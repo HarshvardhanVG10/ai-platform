@@ -1,0 +1,23 @@
+{
+  "name": "ai-platform",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "A governed AI gateway: users and roles, model/tool allowlists, MCP registry, approvals, budgets, audit and dashboards",
+  "scripts": {
+    "start": "node --no-warnings --env-file-if-exists=.env server.js",
+    "dev": "node --no-warnings --watch --env-file-if-exists=.env server.js",
+    "demo-mcp": "node demo-mcp-server.js",
+    "test": "node --no-warnings test/e2e.mjs"
+  },
+  "engines": {
+    "node": ">=22.9"
+  },
+  "dependencies": {
+    "@anthropic-ai/foundry-sdk": "^1.1.1",
+    "@anthropic-ai/sdk": "latest",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^4.21.0",
+    "zod": "^4.6.7"
+  }
+}
