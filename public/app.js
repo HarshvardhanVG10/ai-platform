@@ -35,6 +35,7 @@ const ICONS = {
   users: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
   models: "M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10",
   audit: "M9 11l3 3 8-8M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9",
+  logout: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9",
 };
 function icon(name) { const s = document.createElement("span"); s.innerHTML = `<svg viewBox="0 0 24 24"><path d="${ICONS[name] ?? ""}"/></svg>`; return s.firstChild; }
 const usd = (n) => (n == null ? "—" : n !== 0 && n < 0.01 ? "$" + n.toFixed(4) : "$" + n.toFixed(2));
@@ -140,8 +141,8 @@ async function boot() {
       h("div", null, h("b", null, me.username), h("span", null, `${me.role}${me.team ? " · " + me.team.name : ""}`))),
     meterBox, meterBar,
     h("div", { class: "btns" },
-      h("button", { class: "small", title: "Toggle light/dark", onclick: toggleTheme }, "◐ Theme"),
-      h("button", { class: "small", onclick: async () => { await api("POST", "/api/auth/logout", {}); showLogin(); } }, "Sign out"))));
+      h("button", { class: "small", title: "Toggle light/dark", onclick: toggleTheme }, "◐", h("span", { class: "lbl" }, " Theme")),
+      h("button", { class: "small", title: "Sign out", onclick: async () => { await api("POST", "/api/auth/logout", {}); showLogin(); } }, h("span", { class: "ic-m" }, icon("logout")), h("span", { class: "lbl" }, "Sign out")))));
   go("chat");
 }
 
@@ -170,7 +171,11 @@ views.chat = async (root) => {
   const list = h("div", { class: "convs" });
   const wrap = h("div", { class: "wrap" });
   const log = h("div", { class: "log" }, wrap);
-  const input = h("textarea", { rows: 1, placeholder: "Message… (Enter to send, Shift+Enter for newline)" });
+  const PLACEHOLDER = "Message… (Enter to send, Shift+Enter for newline)";
+  const input = h("textarea", { rows: 1, placeholder: PLACEHOLDER });
+  const narrow = matchMedia("(max-width:820px)"); // the long hint does not fit on a phone
+  const fitPlaceholder = () => { input.placeholder = narrow.matches ? "Message…" : PLACEHOLDER; };
+  fitPlaceholder(); narrow.addEventListener("change", fitPlaceholder);
   const sendBtn = h("button", { class: "primary", type: "submit" }, "Send");
   const stopBtn = h("button", { type: "button", hidden: true, onclick: () => controller?.abort() }, "Stop");
   const meta = h("div", { class: "meta" });

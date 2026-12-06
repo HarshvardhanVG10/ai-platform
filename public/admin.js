@@ -1,8 +1,8 @@
 // Build + govern screens. Relies on helpers from app.js (h, select, api, act, usd, ...).
 
 const table = (headers, rows) =>
-  h("table", null, h("thead", null, h("tr", null, headers.map((x) => h("th", null, x)))),
-    h("tbody", null, rows.length ? rows.map((r) => h("tr", null, r.map((c) => h("td", null, c)))) : h("tr", null, h("td", { colSpan: headers.length, class: "muted" }, "Nothing here yet."))));
+  h("div", { class: "tablewrap" }, h("table", null, h("thead", null, h("tr", null, headers.map((x) => h("th", null, x)))),
+    h("tbody", null, rows.length ? rows.map((r) => h("tr", null, r.map((c) => h("td", null, c)))) : h("tr", null, h("td", { colSpan: headers.length, class: "muted" }, "Nothing here yet.")))));
 
 /** Checkbox group. items: [{id,label}] ; returns { node, get() -> checked ids } */
 function checks(items, selected = []) {
