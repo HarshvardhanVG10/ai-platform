@@ -2,6 +2,14 @@
 
 A governed AI gateway. Every model call and every tool call goes through one backend that checks who you are, what your team may use, whether budget is left, and records the result.
 
+## Screenshots
+
+![Chat](docs/screenshots/chat.png)
+
+| Dashboard | Agents |
+|---|---|
+| ![Dashboard](docs/screenshots/dashboard.png) | ![Agents](docs/screenshots/agents.png) |
+
 | Capability | Where |
 |---|---|
 | **Users & roles** (user / builder / admin), sessions, brute-force limiter | Users & roles |
