@@ -326,7 +326,7 @@ try {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aip-mig-"));
     const file = path.join(dir, "old.db");
     const src = fs.readFileSync(new URL("../src/db.js", import.meta.url), "utf8");
-    const base = /db\.exec\(`\n(CREATE TABLE IF NOT EXISTS teams[\s\S]*?)`\);/.exec(src)[1];
+    const base = /db\.exec\(`\r?\n(CREATE TABLE IF NOT EXISTS teams[\s\S]*?)`\);/.exec(src)[1]; // \r?: the checkout may use CRLF
     const old = new DatabaseSync(file);
     old.exec(base);
     old.exec(`INSERT INTO teams (name) VALUES ('T'); INSERT INTO models (deployment, label) VALUES ('m','m');
