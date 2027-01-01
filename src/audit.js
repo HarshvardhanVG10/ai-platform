@@ -86,12 +86,14 @@ export function recordRequest(user, r, tools = []) {
     const agent = r.agentId != null ? db.prepare("SELECT name FROM agents WHERE id = ?").get(r.agentId) : null;
     const res = db.prepare(
       `INSERT INTO requests (ts, user_id, username, team_id, team_name, agent_id, agent_name, model, status, error,
-         input_tokens, output_tokens, cost_usd, latency_ms, tool_calls, department_id, department_name, system_id, run_id, step, source)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         input_tokens, output_tokens, cost_usd, latency_ms, tool_calls, department_id, department_name, system_id, run_id, step, source,
+         cache_read_tokens, cache_write_tokens, saved_usd, savings, routed_from, steps, cache_hit)
+       VALUES (${Array(28).fill("?").join(",")})`,
     ).run(
       now(), user.id, user.username, v(user.team_id), v(user.team_name), v(r.agentId), v(agent?.name), v(r.model),
       r.status, v(r.error == null ? null : String(r.error).slice(0, 500)), r.inTok ?? 0, r.outTok ?? 0, r.cost ?? 0, r.latency ?? 0, tools.length,
       v(user.department_id), v(user.department_name), v(r.systemId), v(r.runId), v(r.step), r.source ?? "chat",
+      r.cacheRead ?? 0, r.cacheWrite ?? 0, r.saved ?? 0, r.savings && Object.keys(r.savings).length ? JSON.stringify(r.savings) : null, v(r.routedFrom), r.steps ?? 0, r.cacheHit ? 1 : 0,
     );
     const id = Number(res.lastInsertRowid);
     const ins = db.prepare("INSERT INTO tool_calls (request_id, ts, server_slug, tool, ok, latency_ms) VALUES (?,?,?,?,?,?)");
@@ -111,11 +113,21 @@ export function exportChain(afterSeq = 0, limit = 1000) {
   return db.prepare("SELECT seq, ts, kind, payload, kid, prev_hash, hash FROM audit_chain WHERE seq > ? ORDER BY seq LIMIT ?").all(afterSeq, limit);
 }
 
+/**
+ * A record is compared only on the fields it was logged with. A later upgrade may add columns to these tables; without this,
+ * every record written before the upgrade would look "modified" because the live row now has extra (default) columns.
+ * Changing any logged field, or adding a value behind the chain's back to a record that carries that field, still fails.
+ */
+const project = (row, logged) => {
+  if (!row || !logged || typeof logged !== "object") return row;
+  return Object.fromEntries(Object.keys(row).filter((k) => k in logged).map((k) => [k, row[k]]));
+};
+
 const liveRow = (kind, p) => {
-  if (kind === "event") return db.prepare("SELECT * FROM events WHERE id = ?").get(p.id);
-  if (kind === "security") return db.prepare("SELECT * FROM security_events WHERE id = ?").get(p.id);
+  if (kind === "event") return project(db.prepare("SELECT * FROM events WHERE id = ?").get(p.id), p);
+  if (kind === "security") return project(db.prepare("SELECT * FROM security_events WHERE id = ?").get(p.id), p);
   if (kind === "request") return {
-    request: db.prepare("SELECT * FROM requests WHERE id = ?").get(p.request?.id),
+    request: project(db.prepare("SELECT * FROM requests WHERE id = ?").get(p.request?.id), p.request),
     tools: db.prepare("SELECT * FROM tool_calls WHERE request_id = ? ORDER BY id").all(p.request?.id),
   };
   return undefined;

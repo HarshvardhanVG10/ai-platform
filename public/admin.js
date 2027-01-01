@@ -19,6 +19,24 @@ const textInput = (value, ph, extra = {}) => h("input", { value: value ?? "", pl
 const numInput = (value, ph, extra = {}) => h("input", { type: "number", min: 0, step: "any", value: value ?? "", placeholder: ph ?? "", ...extra });
 const toNum = (el) => (el.value === "" ? null : Number(el.value));
 const safeJson = (s) => { try { return s ? JSON.parse(s) : null; } catch { return null; } };
+/** A control with a visible label and optional helper text under it. Helper items may be strings or nodes. */
+const field = (label, control, ...help) => h("label", { class: "field" }, h("span", { class: "lbl" }, label), control, help.flat().filter(Boolean).map((x) => (x instanceof Node ? x : h("small", null, x))));
+/** Same for a checkbox: the box and its label on one line, helper text indented below. */
+const checkField = (box, label, ...help) => h("label", { class: "field check" }, box, h("span", { class: "lbl" }, label), help.flat().filter(Boolean).map((x) => (x instanceof Node ? x : h("small", null, x))));
+/** Money that can be slightly negative (the call that writes a cache costs a little extra). */
+const signedUsd = (n) => (n < 0 ? "−" + usd(-n) : usd(n));
+const pctOf = (x) => `${((x ?? 0) * 100).toFixed(x > 0 && x < 0.1 ? 1 : 0)}%`;
+/** "up to 25 steps · $1.00 · 300s" from an agent's effective limits; `full` adds the output-token limit. */
+const limitsLine = (L, full) => `up to ${plural(L.maxSteps, "step")} · ${usd(L.maxRunUsd)} · ${L.maxSeconds}s${full ? ` · ${num(L.maxOutputTokens)} output tokens per answer` : ""}`;
+/** Only the limits somebody set on purpose (null = platform default). */
+const limitsSet = (l) => {
+  const p = [];
+  if (l?.maxSteps != null) p.push(plural(l.maxSteps, "step"));
+  if (l?.maxRunUsd != null) p.push(usd(l.maxRunUsd));
+  if (l?.maxSeconds != null) p.push(`${l.maxSeconds}s`);
+  if (l?.maxOutputTokens != null) p.push(`${num(l.maxOutputTokens)} output tokens`);
+  return p.length ? p.join(" · ") : "platform default";
+};
 
 const LEVELS = ["public", "internal", "confidential", "restricted"];
 const levelSelect = (value, extra) => select(LEVELS.map((l) => [l, l]), value ?? "internal", extra);
@@ -94,7 +112,7 @@ views.dashboard = async (root) => {
       select([[7, "Last 7 days"], [30, "Last 30 days"], [90, "Last 90 days"]], days, (e) => { sessionStorage.setItem("dashDays", e.target.value); reload(); })),
     h("div", { class: "muted", style: "margin-bottom:12px" }, `Usage, spend, reliability and security findings for the period. ${scoped ? `Scoped to your department (${me.department.name}).` : "Covers every department."}`),
     h("div", { class: "grid" },
-      ...[["Requests", num(t.requests)], ["Spend", usd(t.costUsd)], ["Tokens in / out", `${num(t.inputTokens)} / ${num(t.outputTokens)}`],
+      ...[["Requests", num(t.requests)], ["Spend", usd(t.costUsd)], ...(t.savedUsd > 0 ? [["Saved by optimisations", usd(t.savedUsd)]] : []), ["Tokens in / out", `${num(t.inputTokens)} / ${num(t.outputTokens)}`],
         ["Avg latency", `${num(t.avgLatencyMs)} ms`], ["p95 latency", `${num(t.p95LatencyMs)} ms`], ["Errors + denied", `${t.errors + t.denied} (${errRate.toFixed(1)}%)`],
         ["Security findings", `${num(findings)}${severe ? ` (${severe} high)` : ""}`]]
         .map(([l, v]) => h("div", { class: "stat" }, h("b", null, v), h("span", null, l)))),
@@ -109,6 +127,93 @@ views.dashboard = async (root) => {
     h("h3", null, "Tool usage"),
     table(["Server", "Tool", "Calls", "Failures", "Avg latency"], s.tools.map((x) => [x.server, x.tool, num(x.calls), num(x.failures), `${num(x.avgLatencyMs)} ms`])));
 };
+
+// ---------------------------------------------------------------- savings
+views.savings = async (root) => {
+  const days = Number(sessionStorage.getItem("savDays")) || 30;
+  const s = await api("GET", `/api/admin/savings?days=${days}`);
+  const t = s.totals;
+  const scoped = me.role !== "admin" && me.department;
+  const mechanisms = [
+    ["Prompt caching", t.promptCacheUsd, `The provider re-reads the stable start of a request (tools, system prompt, earlier turns) at about 10% of the normal price. ${num(t.cacheReadTokens)} of ${num(t.inputTokens)} input tokens (${pctOf(t.cacheHitRate)}) came from the cache.`],
+    ["Cheaper fallback model", t.fallbackUsd, `Near a budget limit the request used the model's cheaper fallback model instead of being stopped. ${plural(t.fallbackRequests, "request")} in this period.`],
+    ["Trimmed context", t.contextTrimUsd, `Old tool results were dropped in long agent runs. This is an estimate: tokens removed, priced at the normal input rate. Longest request: ${plural(t.longestRunSteps, "model call")}.`],
+    ["Response cache", t.responseCacheUsd, `${plural(t.responseCacheHits, "answer")} served from the stored-answer cache. It is off unless a platform admin turns it on.`],
+  ];
+  const total = Math.max(0, t.savedUsd);
+  const maxDay = Math.max(0, ...s.byDay.map((d) => d.savedUsd));
+  const bars = h("div", { class: "bars", role: "img", "aria-label": "Savings per day" }, s.byDay.map((d) => {
+    const i = h("i", { title: `${d.day}: saved ${signedUsd(d.savedUsd)} · spent ${usd(d.costUsd)}` });
+    i.style.height = Math.max(3, (Math.max(0, d.savedUsd) / (maxDay || 1)) * 100) + "%"; return i;
+  }));
+  const top = (title, rows, none) => h("div", null, h("h3", null, title), table(["Name", "Requests", "Spent", "Saved"], rows.map((r) => [r.name === "(none)" && none ? none : r.name, num(r.requests), usd(r.costUsd), signedUsd(r.savedUsd)])));
+  const settingsBox = has(R.platform) ? h("div") : null;
+
+  put(root,
+    h("div", { class: "row" }, h("h2", { style: "margin:0" }, "Savings"), h("span", { class: "grow" }),
+      h("label", { class: "inline" }, h("span", { class: "muted" }, "Period"),
+        select([[7, "Last 7 days"], [30, "Last 30 days"], [90, "Last 90 days"]], days, (e) => { sessionStorage.setItem("savDays", e.target.value); reload(); }))),
+    h("div", { class: "muted", style: "margin-bottom:12px" }, `What the platform saved automatically by caching, trimming and choosing cheaper models, from ${plural(t.requests, "successful request")}. ${scoped ? `Scoped to your department (${me.department.name}).` : "Covers every department."}`),
+    h("div", { class: "grid" },
+      ...[["Spent", usd(t.costUsd)], ["Saved", signedUsd(t.savedUsd)], ["Would have cost", usd(t.withoutOptimisationsUsd)], ["Cache hit rate", pctOf(t.cacheHitRate)]]
+        .map(([l, v]) => h("div", { class: "stat" }, h("b", null, v), h("span", null, l)))),
+    t.savedUsd > 0 ? null : h("div", { class: "card muted" }, "Nothing saved yet: savings appear as agents and chats repeat large prompts."),
+    h("h3", null, "Where the savings came from"),
+    table(["Mechanism", "Saved", "Share"], mechanisms.map(([name, usdSaved, text]) => [
+      h("div", null, h("b", null, name), h("div", { class: "muted" }, text)), signedUsd(usdSaved), h("div", null, hbar(Math.max(0, usdSaved), total), total ? pctOf(Math.max(0, usdSaved) / total) : "0%")])),
+    s.note && h("div", { class: "muted", style: "margin-top:8px" }, s.note),
+    t.savedUsd > 0 && [h("h3", null, "Saved per day"), bars,
+      top("Top agents by savings", s.byAgent, "(no agent: direct model or system calls)"), has(R.auditors) && top("Top departments by savings", s.byDepartment), top("Top models by savings", s.byModel)],
+    settingsBox);
+  if (settingsBox) await savingsSettings(settingsBox);
+};
+
+/** Platform admins only: the switches behind the savings, bound to /api/admin/optimizer. */
+async function savingsSettings(box) {
+  let o;
+  try { o = await api("GET", "/api/admin/optimizer"); } catch (e) { if (e.status !== 401) box.replaceChildren(h("div", { class: "bad" }, e.message)); return; }
+  const st = o.settings, d = o.defaults, err = h("div", { class: "bad" });
+  const flag = (k) => h("input", { type: "checkbox", checked: !!st[k] });
+  const whole = (k, min, max) => numInput(st[k], String(d[k]), { step: 1, min, max });
+  const f = {
+    promptCaching: flag("promptCaching"), contextTrim: flag("contextTrim"), responseCache: flag("responseCache"),
+    toolResultMaxChars: whole("toolResultMaxChars", 1000, 500000), contextSoftTokens: whole("contextSoftTokens", 5000, 1000000), keepRecentToolTurns: whole("keepRecentToolTurns", 1, 50),
+    budgetFallbackPct: whole("budgetFallbackPct", 0, 99), responseCacheTtlMinutes: whole("responseCacheTtlMinutes", 1, 10080),
+  };
+  const read = () => Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.type === "checkbox" ? el.checked : el.value === "" ? null : Number(el.value)]));
+  const save = async () => {
+    const r = await actIn(err, () => api("PUT", "/api/admin/optimizer", { settings: read() }));
+    if (!r) return;
+    toast(r.purgedCachedAnswers ? `Savings settings saved. ${plural(r.purgedCachedAnswers, "stored answer")} deleted.` : "Savings settings saved");
+    await savingsSettings(box);
+  };
+  const purge = async () => {
+    if (!confirm("Delete every stored answer now? Nothing else changes; new answers are stored again if the response cache is on.")) return;
+    const r = await actIn(err, () => api("POST", "/api/admin/optimizer/cache/purge", {}));
+    if (!r) return;
+    toast(`Deleted ${plural(r.purged, "stored answer")}`);
+    await savingsSettings(box);
+  };
+  box.replaceChildren(h("h3", null, "Savings settings"),
+    h("div", { class: "card" },
+      h("div", { class: "muted", style: "margin-bottom:8px" }, "Platform-wide switches. They change what happens on the next request and are written to the audit log. None of them widens access: security checks run first."),
+      !o.promptCachingAvailable && h("div", { class: "warn" }, "The model provider rejected caching; it is off until the server restarts."),
+      h("div", { class: "fields" },
+        checkField(f.promptCaching, "Prompt caching", "The provider re-reads the stable start of a request at about 10% of the normal price. Recommended."),
+        checkField(f.contextTrim, "Trim old tool results in long agent runs", "Applies to platform agents. External systems also need their owner to opt in on the system's page."),
+        checkField(f.responseCache, "Response cache (off by default)", "Answers an identical, tool-free request from a stored answer instead of calling the model.",
+          h("small", { class: "warn" }, "Stores model answers (encrypted, expiring). Turning it off deletes them.")),
+        field("Longest tool result kept (characters)", f.toolResultMaxChars, `Longer results are cut, keeping the start and the end, so one huge result is not paid for again on every step. 1,000 to 500,000. Default ${num(d.toolResultMaxChars)}.`),
+        field("Start trimming at about (tokens)", f.contextSoftTokens, `Old tool results are only dropped once the conversation is this large. 5,000 to 1,000,000. Default ${num(d.contextSoftTokens)}.`),
+        field("Recent tool turns always kept", f.keepRecentToolTurns, `The newest tool exchanges are never trimmed. 1 to 50. Default ${num(d.keepRecentToolTurns)}.`),
+        field("Use the fallback model at (% of budget used)", f.budgetFallbackPct, `Near a budget limit a request uses the model's cheaper fallback (set under Models & pricing) if the caller may use it. 0 means never. Default ${d.budgetFallbackPct}.`),
+        field("Keep stored answers for (minutes)", f.responseCacheTtlMinutes, `Only used while the response cache is on. 1 to 10,080 (one week). Default ${num(d.responseCacheTtlMinutes)}.`)),
+      h("div", { class: "row" }, h("button", { class: "primary", onclick: save }, "Save savings settings"),
+        h("span", { class: "grow" }),
+        h("span", { class: "muted", id: "cache-status" }, `Response cache: ${plural(o.cache.entries, "stored answer")}, ${plural(o.cache.hits, "hit")} so far${o.cache.maxEntries ? ` (holds up to ${num(o.cache.maxEntries)})` : ""}`),
+        h("button", { class: "small danger", onclick: purge }, "Delete stored answers")),
+      err, o.note && h("div", { class: "muted" }, o.note)));
+}
 
 // ---------------------------------------------------------------- approvals
 views.approvals = async (root) => {
@@ -133,6 +238,7 @@ views.approvals = async (root) => {
     h("div", { class: "row" }, h("b", null, `${g.name} (v${g.version})`), h("span", { class: "muted" }, `by ${g.owner ?? "?"} · model ${g.model} · tools: ${g.servers.join(", ") || "none"}`), h("span", { class: "grow" }),
       decide(`/api/admin/agents/${g.id}/decision`, "approve", "Agent approved", undefined, () => ({ version: g.version })), decide(`/api/admin/agents/${g.id}/decision`, "reject", "Agent rejected")),
     g.description && h("div", { class: "muted" }, g.description),
+    g.effectiveLimits && h("div", { class: "muted" }, `Run limits: ${limitsLine(g.effectiveLimits, true)}`),
     h("pre", { class: "prompt" }, g.systemPrompt));
   const systemCard = (x) => h("div", { class: "card" },
     h("div", { class: "row" }, h("b", null, x.name), h("span", { class: "badge" }, x.framework), classBadge(x.classification), h("span", { class: "muted" }, `by ${x.owner ?? "?"}`), h("span", { class: "grow" }),
@@ -153,7 +259,10 @@ views.approvals = async (root) => {
 views.agents = async (root) => {
   const manager = has(R.manage), isAdmin = me.role === "admin";
   // builders cannot list /admin/models; they see the models their team was granted
-  const [agents, models, servers, depts] = await Promise.all([api("GET", "/api/agents"), manager ? api("GET", "/api/admin/models") : api("GET", "/api/models"), api("GET", "/api/mcp/servers"), manager ? api("GET", "/api/admin/departments") : null]);
+  const [agents, models, servers, depts, cap] = await Promise.all([api("GET", "/api/agents"), manager ? api("GET", "/api/admin/models") : api("GET", "/api/models"), api("GET", "/api/mcp/servers"), manager ? api("GET", "/api/admin/departments") : null, api("GET", "/api/capacity")]);
+  const raise = cap.canRaiseAbove === "ceiling";
+  // [key, label, step, how to print a value]
+  const LIMITS = [["maxSteps", "Tool steps per run", 1, num], ["maxRunUsd", "Dollars per run", "any", usd], ["maxSeconds", "Seconds per run", 1, num], ["maxOutputTokens", "Output tokens per answer", 1, num]];
   const modelList = models.filter((m) => m.enabled !== false).map((m) => ({ id: m.id, label: m.label, max: m.maxClassification }));
   const modelName = (id) => modelList.find((m) => m.id === id)?.label ?? `#${id}`;
   const serverName = (id) => servers.find((s) => s.id === id)?.name ?? `#${id}`;
@@ -166,14 +275,26 @@ views.agents = async (root) => {
     const model = select(modelList.map((m) => [m.id, m.max ? `${m.label} (up to ${m.max} data)` : m.label]), a?.modelId ?? modelList[0]?.id);
     const tools = checks(servers.filter((s) => s.versions.some((v) => v.isActive)).map((s) => ({ id: s.id, label: `${s.name} (${s.classification})` })), a?.serverIds ?? []);
     const err = h("div", { class: "bad" });
+    const lim = Object.fromEntries(LIMITS.map(([k, , step]) => {
+      const b = cap.agents[k], mine = a?.limits?.[k] ?? 0;
+      return [k, numInput(a?.limits?.[k], String(b.default), { step, min: step === "any" ? 0.01 : 1, max: Math.max(raise ? b.max : b.default, mine) })];
+    }));
     const save = async () => {
-      const body = { name: name.value, description: desc.value, systemPrompt: prompt.value, modelId: Number(model.value), serverIds: tools.get() };
+      const body = { name: name.value, description: desc.value, systemPrompt: prompt.value, modelId: Number(model.value), serverIds: tools.get(),
+        limits: Object.fromEntries(LIMITS.map(([k]) => [k, toNum(lim[k])])) }; // empty box = null = the platform default
       const r = await actIn(err, () => (a ? api("PATCH", `/api/agents/${a.id}`, body) : api("POST", "/api/agents", body)), a ? "Agent updated" : "Agent created");
       if (r) { if (r.status === "pending") toast("Saved. It needs approval before others can use it."); reload(); }
     };
     formBox.replaceChildren(h("div", { class: "card" }, h("h3", { style: "margin-top:0" }, a ? `Edit ${a.name}` : "New agent"),
       h("div", { class: "row" }, name, desc, model), prompt,
-      h("div", null, "Tools (only servers with an approved, active version). A model can only use tool servers whose data classification it is approved for:"), tools.node, err,
+      h("div", null, "Tools (only servers with an approved, active version). A model can only use tool servers whose data classification it is approved for:"), tools.node,
+      h("fieldset", { class: "group" }, h("legend", null, "Run limits"),
+        h("div", { class: "muted" }, `How far one run of this agent may go. Leave a box empty to use the platform default (shown greyed out). ${raise
+          ? "As a department or platform admin you can set values up to the ceiling."
+          : "Builders can set values up to the default; only a department or platform admin can go higher, up to the ceiling."} Budgets and security checks still apply at every step.`),
+        h("div", { class: "fields" }, LIMITS.map(([k, label, , fmt]) => field(label, lim[k], `Default ${fmt(cap.agents[k].default)} · ceiling ${fmt(cap.agents[k].max)}`))),
+        h("div", { class: "muted" }, `Built in for every agent: up to ${plural(cap.parallelTools, "tool call")} run in parallel, an answer cut off by the output limit continues automatically, and an agent repeating the same tool call is stopped.`)),
+      err,
       h("div", { class: "row" }, h("button", { class: "primary", onclick: save }, a ? "Save changes" : "Create agent"), a && h("button", { onclick: () => form() }, "Cancel"),
         !isAdmin && h("span", { class: "muted" }, "New agents and edits may need approval from another administrator before others can use them."))));
   }
@@ -183,10 +304,10 @@ views.agents = async (root) => {
     const vs = await act(() => api("GET", `/api/agents/${a.id}/versions`));
     if (!vs) return;
     histBox.replaceChildren(h("div", { class: "row" }, h("h3", { style: "margin:14px 0 6px" }, `Version history · ${a.name}`), h("span", { class: "grow" }), h("button", { class: "small", onclick: () => histBox.replaceChildren() }, "Close")),
-      h("div", { class: "muted", style: "margin-bottom:8px" }, "Every change is kept. Restoring an old version creates a new version (history is never rewritten) and goes through the normal approval rule."),
-      table(["Version", "Changed by", "When", "Model", "Tools", "Prompt", ""], vs.map((v) => [
+      h("div", { class: "muted", style: "margin-bottom:8px" }, "Every change is kept. Restoring an old version creates a new version (history is never rewritten) and goes through the normal approval rule. It brings back the prompt, model and tools; the run limits stay as they are now."),
+      table(["Version", "Changed by", "When", "Model", "Tools", "Run limits", "Prompt", ""], vs.map((v) => [
         h("span", null, `v${v.version} `, v.version === a.version && h("span", { class: "badge active" }, "current")), v.changedBy ?? "?", when(v.createdAt), modelName(v.modelId),
-        v.serverIds.map(serverName).join(", ") || "—", h("details", null, h("summary", null, "view"), h("pre", { class: "prompt" }, v.systemPrompt)),
+        v.serverIds.map(serverName).join(", ") || "—", limitsSet(v.limits), h("details", null, h("summary", null, "view"), h("pre", { class: "prompt" }, v.systemPrompt)),
         v.version !== a.version && h("button", { class: "small", onclick: async () => {
           if (!confirm(`Restore v${v.version} of ${a.name} as a new version?`)) return;
           const r = await act(() => api("POST", `/api/agents/${a.id}/rollback`, { version: v.version }));
@@ -198,7 +319,8 @@ views.agents = async (root) => {
   put(root, h("h2", null, "Agents"),
     h("div", { class: "muted", style: "margin-bottom:10px" }, "An agent is a saved prompt, a model and a set of tools. Changes are versioned, can be rolled back, and are approved before others can use them."),
     table(["Name", "Status", "Model", "Tools", manager && "Department", "Owner", ""].filter((x) => x !== false), agents.map((a) => [
-      h("div", null, h("b", null, a.name), h("div", { class: "muted" }, [`v${a.version}`, a.description].filter(Boolean).join(" · "))), badge(a.status), modelName(a.modelId),
+      h("div", null, h("b", null, a.name), h("div", { class: "muted" }, [`v${a.version}`, a.description].filter(Boolean).join(" · ")),
+        a.effectiveLimits && h("div", { class: "muted nowrap", title: `What one run of this agent may use, including up to ${num(a.effectiveLimits.maxOutputTokens)} output tokens per answer. Set in the agent's Run limits.` }, limitsLine(a.effectiveLimits), Object.values(a.limits ?? {}).some((x) => x != null) && " (custom)")), badge(a.status), modelName(a.modelId),
       a.serverIds.map(serverName).join(", ") || "—", ...(manager ? [deptName(a.departmentId)] : []), a.owner,
       h("div", { class: "row" },
         a.canEdit && h("button", { class: "small", onclick: () => { form(a); formBox.scrollIntoView(); } }, "Edit"),
@@ -349,14 +471,31 @@ views.models = async (root) => {
       ? "Deployment names must match your provider exactly. Prices (USD per million tokens) drive cost tracking and budgets. Max classification is the most sensitive data a model is approved to process; it cannot be combined with tool servers above that level. Disabling a model blocks it for everyone."
       : "The models your department may use, with the most sensitive data each is approved to process. Platform administrators manage this list."),
     editable && h("div", { class: "card" }, h("div", { class: "row" }, nd, nl, ni, no, nc, h("button", { class: "primary", onclick: async () => { if (await actIn(addErr, () => api("POST", "/api/admin/models", { deployment: nd.value, label: nl.value || nd.value, inputPrice: toNum(ni) ?? 0, outputPrice: toNum(no) ?? 0, maxClassification: nc.value }), "Model added")) reload(); } }, "Add model")), addErr),
-    table(["Deployment", "Label", "$/M input", "$/M output", "Max classification", "Enabled", editable && ""].filter((x) => x !== false), models.map((m) => {
-      if (!editable) return [m.deployment, m.label, m.inputPrice, m.outputPrice, classBadge(m.maxClassification), m.enabled ? "yes" : "no"];
+    table(["Deployment", "Label", "$/M input", "$/M output", "Max classification", "Fallback model (used near a budget limit)", "Enabled", editable && ""].filter((x) => x !== false), models.map((m) => {
+      const fallbackName = models.find((o) => o.id === m.fallbackModelId)?.label;
+      if (!editable) return [m.deployment, m.label, m.inputPrice, m.outputPrice, classBadge(m.maxClassification), m.fallbackModelId == null ? "none" : fallbackName ?? `#${m.fallbackModelId}`, m.enabled ? "yes" : "no"];
       const label = textInput(m.label), pi = numInput(m.inputPrice), po = numInput(m.outputPrice), en = h("input", { type: "checkbox", checked: m.enabled }), mc = levelSelect(m.maxClassification);
-      return [m.deployment, label, pi, po, mc, en, h("button", { class: "small primary", onclick: async () => { if (await act(() => api("PATCH", `/api/admin/models/${m.id}`, { label: label.value, inputPrice: toNum(pi) ?? 0, outputPrice: toNum(po) ?? 0, enabled: en.checked, maxClassification: mc.value }), "Saved")) reload(); } }, "Save")];
-    })));
+      // any other model; the server refuses one that is not cheaper than this model
+      const fb = select([["", "none"], ...models.filter((o) => o.id !== m.id).map((o) => [o.id, `${o.label} ($${o.inputPrice} / $${o.outputPrice} per M)`])], m.fallbackModelId ?? "");
+      fb.setAttribute("aria-label", `Fallback model for ${m.label}`);
+      return [m.deployment, label, pi, po, mc, fb, en, h("button", { class: "small primary", onclick: async () => {
+        if (await act(() => api("PATCH", `/api/admin/models/${m.id}`, { label: label.value, inputPrice: toNum(pi) ?? 0, outputPrice: toNum(po) ?? 0, enabled: en.checked, maxClassification: mc.value, fallbackModelId: fb.value === "" ? null : Number(fb.value) }), "Saved")) reload();
+      } }, "Save")];
+    })),
+    h("div", { class: "muted", style: "margin-top:8px" }, "Fallback model: when a caller is near a budget limit, a request for this model is answered by its fallback instead, if the caller may use that model. The fallback must be cheaper. Savings from this appear under Savings."));
 };
 
 // ---------------------------------------------------------------- audit
+/** Compact "what optimisation did this request get" cell for the request log: saved $, cache hit, fallback model, steps. */
+function requestSavings(r) {
+  const pills = [];
+  if (r.saved_usd > 0) pills.push(h("span", { class: "pill ok", title: `${num(r.cache_read_tokens)} tokens read from the provider cache, ${num(r.cache_write_tokens)} written` }, `saved ${usd(r.saved_usd)}`));
+  if (r.cache_hit) pills.push(h("span", { class: "pill ok", title: "Answered from the stored-answer cache; the model was not called" }, "from cache"));
+  if (r.routed_from) pills.push(h("span", { class: "pill warn", title: "Near a budget limit, so the cheaper fallback model answered" }, `fallback from ${r.routed_from}`));
+  if (r.steps > 1) pills.push(h("span", { class: "pill", title: "Model calls made for this request" }, `${r.steps} steps`));
+  return pills.length ? h("div", { class: "pills" }, pills) : "—";
+}
+
 views.audit = async (root) => {
   const tab = sessionStorage.getItem("auditTab") || "requests";
   const status = sessionStorage.getItem("auditStatus") || "";
@@ -366,9 +505,9 @@ views.audit = async (root) => {
     const rows = await api("GET", `/api/admin/requests?limit=200${status ? "&status=" + status : ""}`);
     const filter = select([["", "All statuses"], ["ok", "ok"], ["error", "error"], ["denied", "denied"]], status, (e) => { sessionStorage.setItem("auditStatus", e.target.value); reload(); });
     body = h("div", null, h("div", { class: "row" }, filter),
-      table(["Time", "User", "Department", "Team", "Agent", "Model", "Source", "Run / step", "Status", "Tokens in/out", "Cost", "Latency", "Tools", "Error"], rows.map((r) => [when(r.ts), r.username, r.department_name ?? "—", r.team_name ?? "—", r.agent_name ?? "—", r.model ?? "—",
+      table(["Time", "User", "Department", "Team", "Agent", "Model", "Source", "Run / step", "Status", "Tokens in/out", "Cost", "Savings", "Latency", "Tools", "Error"], rows.map((r) => [when(r.ts), r.username, r.department_name ?? "—", r.team_name ?? "—", r.agent_name ?? "—", r.model ?? "—",
         r.source ?? "chat", r.run_id ? h("span", { title: r.run_id }, `${r.run_id.slice(0, 8)}…${r.step ? " · " + r.step : ""}`) : "—",
-        badge(r.status), `${num(r.input_tokens)} / ${num(r.output_tokens)}`, usd(r.cost_usd), `${num(r.latency_ms)} ms`, r.tool_calls, r.error ?? ""])));
+        badge(r.status), `${num(r.input_tokens)} / ${num(r.output_tokens)}`, usd(r.cost_usd), requestSavings(r), `${num(r.latency_ms)} ms`, r.tool_calls, r.error ?? ""])));
   } else if (tab === "tool-calls") {
     const rows = await api("GET", "/api/admin/tool-calls?limit=200");
     body = table(["Time", "Request", "Server", "Tool", "Result", "Latency"], rows.map((r) => [when(r.ts), `#${r.request_id}`, r.server_slug, r.tool, badge(r.ok ? "ok" : "error"), `${num(r.latency_ms)} ms`]));

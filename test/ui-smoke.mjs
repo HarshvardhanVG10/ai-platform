@@ -13,7 +13,7 @@ const PORT = 3981, MCP = 3982, PORT2 = 3984, BASE = `http://127.0.0.1:${PORT}`;
 const PW = { admin: "Granite-Harbor-4729", fin_admin: "Cedar-Lantern-5821", fin_builder: "Willow-Ember-9157", fin_user: "Birch-Falcon-2290", auditor: "Harbor-Violet-3308" };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const W = Number(process.env.UI_WIDTH) || 1280;   // UI_WIDTH=390 checks the phone layout
-const ALL = "chat agents servers systems dashboard approvals departments teams users models security audit";
+const ALL = "chat agents servers systems dashboard savings approvals departments teams users models security audit";
 
 function findBrowser() {
   const fixed = process.platform === "win32"
@@ -79,6 +79,21 @@ async function shot(name) {
   fs.writeFileSync(path.join(out, `${name}.png`), Buffer.from((await cdp.send("Page.captureScreenshot", { format: "png" })).data, "base64"));
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: W, height: 800, deviceScaleFactor: 1, mobile: false });
 }
+/** A deliberate 4xx makes the browser log "Failed to load resource"; that is expected here, so remove it. Anything else still fails the run. */
+async function expectFailure(status) {
+  for (let i = 0; i < 30; i++) {
+    const k = problems.findIndex((p) => p.includes(`status of ${status}`));
+    if (k >= 0) { problems.splice(k, 1); return; }
+    await sleep(100);
+  }
+  throw new Error(`the browser did not log the expected HTTP ${status}`);
+}
+/** Inputs of the labelled controls (label.field > .lbl) that the savings, run-limit and capacity forms use. */
+const fieldEl = (label) => `[...document.querySelectorAll('#view label.field')].find((l) => l.querySelector('.lbl')?.textContent.trim() === ${JSON.stringify(label)})?.querySelector('input')`;
+const setField = (label, value) => ev(`(() => { const el = ${fieldEl(label)}; if (!el) return false; if (el.type === 'checkbox') el.checked = ${JSON.stringify(value)}; else el.value = ${JSON.stringify(String(value))}; return true; })()`)
+  .then((ok) => assert.ok(ok, `no "${label}" control`));
+const getField = (label) => ev(`(() => { const el = ${fieldEl(label)}; return el ? (el.type === 'checkbox' ? el.checked : el.value) : undefined; })()`);
+const viewText = () => ev(`document.querySelector('#view').textContent`);
 async function openLogin() {
   await cdp.send("Network.clearBrowserCookies");
   await cdp.send("Page.navigate", { url: BASE + "/" });
@@ -113,33 +128,120 @@ async function seed() {
     await fetch(BASE + "/v1/messages", { method: "POST", headers: { "content-type": "application/json", "x-api-key": key, "x-platform-run-id": "run-demo-1", "x-platform-step": step },
       body: JSON.stringify({ model: models[0].deployment, max_tokens: 50, messages: [{ role: "user", content }] }) });
   }
+  const big = "The quick brown fox jumps over the lazy dog. ".repeat(140);      // long enough to be worth caching; the second call reads it back at a tenth of the price
+  for (const step of ["first", "again"]) {
+    const r = await fetch(BASE + "/v1/messages", { method: "POST", headers: { "content-type": "application/json", "x-api-key": key, "x-platform-run-id": "run-demo-2", "x-platform-step": step },
+      body: JSON.stringify({ model: models[0].deployment, max_tokens: 50, system: big, messages: [{ role: "user", content: "summarise" }] }) });
+    assert.equal(r.status, 200, await r.text());
+  }
 }
 
 // ------------------------------------------------------------------ one role, every screen
 /** Extra interactions that exercise the more complex screens. */
 const extras = {
-  chat: async () => { await ev(`(() => { const t = document.querySelector('.composer textarea'); t.value = 'hello'; document.querySelector('.composer').requestSubmit(); })()`); await waitFor(`!!document.querySelector('.msgrow.bot .msg')?.textContent.trim() && !document.querySelector('.msg.err')`, "a chat reply", 20000); },
+  chat: async () => { await ev(`(() => { const t = document.querySelector('.composer textarea'); t.value = 'hello'; document.querySelector('.composer').requestSubmit(); })()`); await waitFor(`!!document.querySelector('.msgrow.bot .msg')?.textContent.trim() && !document.querySelector('.msg.err')`, "a chat reply", 20000);
+    await waitFor(`/tokens · \\$/.test(document.querySelector('.composer .meta')?.textContent ?? '')`, "the usage footer");
+    // what the footer says when a reply was cheaper, cached or took several steps
+    assert.equal(await ev(`doneSummary({ usage: { input: 1200, output: 40, costUsd: 0.0031, savedUsd: 0.0043, cacheReadTokens: 900, steps: 4 }, cached: false }, 'Stopped: the step limit for this agent (25) was reached.')`),
+      "1,200 in / 40 out tokens · $0.0031 · saved $0.0043 (900 tokens read from cache) · 4 steps · Stopped: the step limit for this agent (25) was reached.");
+    assert.equal(await ev(`doneSummary({ usage: { input: 0, output: 0, costUsd: 0, savedUsd: 0.5, steps: 1 }, cached: true }, '')`), "0 in / 0 out tokens · $0.00 · answered from cache · saved $0.50");
+  },
   agents: async (role) => {
     if (role !== "admin") return;
     await rowButton("Fin helper", "History"); await waitFor(`document.querySelector('#view').textContent.includes('Version history')`, "the history panel");
     assert.match(await toasted(() => clickText("#view button", "Restore")), /Restored as v3/);
+
+    // run limits: the inputs show the platform defaults, a value round-trips, and the server's refusal is shown in the form
+    const cap = await ev(`fetch('/api/capacity').then((r) => r.json())`);
+    await rowButton("Fin helper", "Edit"); await waitFor(`!!document.querySelector('#view fieldset.group')`, "the agent editor");
+    assert.equal(await ev(`document.querySelector('#view fieldset.group legend').textContent`), "Run limits");
+    for (const [label, key] of [["Tool steps per run", "maxSteps"], ["Dollars per run", "maxRunUsd"], ["Seconds per run", "maxSeconds"], ["Output tokens per answer", "maxOutputTokens"]]) {
+      assert.equal(await ev(`${fieldEl(label)}?.placeholder`), String(cap.agents[key].default), `${label}: placeholder is the platform default`);
+      assert.equal(await getField(label), "", `${label}: empty means default`);
+    }
+    assert.match(await viewText(), /ceiling/, "the helper text names the ceiling");
+    await shot("admin-agent-editor");
+    await setField("Tool steps per run", 40); await setField("Dollars per run", 2.5);
+    assert.match(await toasted(() => clickText("#view button", "Save changes")), /^(Agent updated|Saved\. It needs approval)/);   // the agent is still waiting for approval, and that toast replaces the first
+    assert.match(await viewText(), /up to 40 steps · \$2\.50/, "the agent list summarises the effective limits");
+    await rowButton("Fin helper", "Edit"); await waitFor(`!!document.querySelector('#view fieldset.group')`, "the agent editor again");
+    assert.equal(await getField("Tool steps per run"), "40", "the saved step limit round-trips");
+    assert.equal(await getField("Dollars per run"), "2.5", "the saved dollar limit round-trips");
+    await setField("Tool steps per run", cap.agents.maxSteps.max + 1);
+    await clickText("#view button", "Save changes"); await expectFailure(400);
+    await waitFor(`[...document.querySelectorAll('#view .bad')].some((e) => /cannot be more than/.test(e.textContent))`, "the server's ceiling message in the form");
+    await clickText("#view button", "Cancel");
   },
   servers: async (role) => {
     if (role !== "admin") return;
     await clickText("#view button", "Exposed tools"); await waitFor(`!!document.querySelector('#view .card .card')`, "the tool editor");
     assert.match(await toasted(() => clickText("#view .card .card button", "Save")), /Exposed tools updated/);
   },
+  models: async (role) => {
+    if (role !== "admin") return;
+    const row = (dep) => `[...document.querySelectorAll('#view tbody tr')].find((r) => r.cells[0].textContent.trim() === ${JSON.stringify(dep)})`;
+    const choose = (dep, to) => ev(`(() => { const s = ${row(dep)}.querySelector('select[aria-label^="Fallback model"]'); const o = [...s.options].find((o) => o.textContent.startsWith(${JSON.stringify(to + " (")})); s.value = o.value; })()`);
+    const save = (dep) => ev(`[...${row(dep)}.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Save').click()`);
+    assert.ok((await viewText()).includes("Fallback model (used near a budget limit)"), "the models table has the fallback column");
+    // the cheapest model cannot fall back to a dearer one: the server says so and the screen shows it
+    await choose("claude-sonnet-5-5", "claude-opus-5-5"); await ev(`document.querySelector('#toast').hidden = true`); await save("claude-sonnet-5-5"); await expectFailure(400);
+    await waitFor(`!document.querySelector('#toast').hidden && document.querySelector('#toast').className === 'err' && /cheaper/.test(document.querySelector('#toast').textContent)`, "the server's 'must be cheaper' message");
+    await choose("claude-opus-5", "claude-sonnet-5-5");
+    assert.equal(await toasted(() => save("claude-opus-5")), "Saved");
+    assert.equal(await ev(`${row("claude-opus-5")}.querySelector('select[aria-label^="Fallback model"]').selectedOptions[0].textContent.startsWith('claude-sonnet-5-5 (')`), true, "the chosen fallback model was saved");
+  },
   approvals: async (role) => { if (role === "admin") assert.match(await toasted(() => clickText("#view button", "Approve checked tools")), /Approved/); },
+  savings: async (role) => {
+    const text = await viewText();
+    for (const l of ["Spent", "Saved", "Would have cost", "Cache hit rate"]) assert.ok(text.includes(l), `savings card "${l}"`);
+    assert.ok(text.includes("Prompt caching") && text.includes("Cheaper fallback model") && text.includes("Trimmed context") && text.includes("Response cache"), "savings by mechanism");
+    assert.ok(!text.includes("Nothing saved yet"), "the seeded repeated prompt shows up as a saving");
+    assert.ok(await ev(`document.querySelectorAll('#view .bars > i').length >= 1`), "per-day bars");
+    assert.ok(await ev(`!!document.querySelector('#view select') && [...document.querySelector('#view select').options].map((o) => o.value).join() === '7,30,90'`), "the 7/30/90 day selector");
+    assert.equal(text.includes("Savings settings"), role === "admin", "the settings card is for platform admins only");
+    if (role !== "admin") return;
+    assert.ok(text.includes("Stores model answers (encrypted, expiring). Turning it off deletes them."), "response cache warning");
+    assert.ok(!text.includes("rejected caching"), "no provider warning while caching works");
+    assert.equal(await getField("Prompt caching"), true);
+    assert.equal(await getField("Response cache (off by default)"), false);
+    await setField("Longest tool result kept (characters)", 30000);
+    assert.equal(await toasted(() => clickText("#view button", "Save savings settings")), "Savings settings saved");
+    await ev(`reload()`); await settle();                                                   // a fresh load from the server, not the box the value was typed into
+    assert.equal(await getField("Longest tool result kept (characters)"), "30000", "the saved setting round-trips");
+    await setField("Recent tool turns always kept", 0);                                     // the server's validation message is shown next to the button
+    await clickText("#view button", "Save savings settings"); await expectFailure(400);
+    await waitFor(`[...document.querySelectorAll('#view .bad')].some((e) => /keepRecentToolTurns must be a whole number/.test(e.textContent))`, "the server's validation message");
+    await setField("Recent tool turns always kept", 3);
+    assert.match(await toasted(() => clickText("#view button", "Delete stored answers")), /Deleted 0 stored answers/);
+    assert.ok((await viewText()).includes("Response cache: 0 stored answers"), "the cache status line");
+  },
   departments: async (role) => { if (role === "admin") assert.equal(await toasted(() => clickText("#view button", "Save department")), "Saved"); },
   teams: async () => { assert.equal(await toasted(() => clickText("#view button", "Save policy")), "Saved"); },
   users: async (role) => { if (role === "admin") assert.equal(await toasted(() => clickText("#view button", "Save")), "Saved"); },
-  systems: async () => {
+  systems: async (role) => {
     await ev(`[...document.querySelectorAll('#view tbody tr')].find((r) => r.textContent.includes('ops-graph')).querySelector('button').click()`);
     await waitFor(`document.querySelector('#view').textContent.includes('API keys')`, "system detail");
     await clickText("#view button", "Issue key"); await waitFor(`document.querySelector('.keycard code.secret')?.textContent.startsWith('apk_')`, "the one-time key card");
     await waitFor(`!!document.querySelector('button[title="Open this run"]')`, "the runs table");
     await clickText("#view button", "run-demo-1"); await waitFor(`document.querySelector('#view').textContent.includes('Model calls in order')`, "run detail");
     assert.ok(await ev(`document.querySelector('#view').textContent.includes('plan') && document.querySelector('#view').textContent.includes('dlp')`), "run detail shows its steps and the DLP finding");
+
+    // capacity: limits are editable by department/platform admins (both run this), the opt-ins by the owner
+    assert.ok(await ev(`[...document.querySelectorAll('#view h3')].some((x) => x.textContent === 'Capacity')`), "the Capacity card");
+    for (const l of ["Requests per minute", "Parallel calls", "Max dollars per run"]) assert.equal(await ev(`${fieldEl(l)}?.disabled`), false, `${l} is editable for ${role}`);
+    await setField("Max dollars per run", 99999);
+    await clickText("#view button", "Save capacity"); await expectFailure(400);
+    await waitFor(`[...document.querySelectorAll('#view .bad')].some((e) => /at most/.test(e.textContent))`, "the server's ceiling message in the capacity card");
+    await setField("Max dollars per run", ""); await setField("Requests per minute", 120); await setField("Parallel calls", 4);
+    await setField("Trim old tool results in long runs", true); await setField("Use the cheaper fallback model near a budget limit", true);
+    assert.equal(await toasted(() => clickText("#view button", "Save capacity")), "Capacity saved");
+    await ev(`reload()`); await settle();                                                   // the open system is remembered, so this reloads its detail from the server
+    await waitFor(`${fieldEl("Requests per minute")}?.value === '120'`, "the capacity card to reload");
+    assert.equal(await getField("Parallel calls"), "4"); assert.equal(await getField("Max dollars per run"), "");
+    assert.equal(await getField("Trim old tool results in long runs"), true); assert.equal(await getField("Use the cheaper fallback model near a budget limit"), true);
+    assert.match(await viewText(), /In effect now: 120 per minute/, "the effective value is shown");
+    await waitFor(`!!document.querySelector('button[title="Open this run"]')`, "the runs table");
+    assert.ok(await ev(`[...document.querySelectorAll('#view th')].some((x) => x.textContent === 'Saved')`), "the runs table gets a Saved column once something was saved");
   },
   security: async (role) => {
     const tabs = await ev(`[...document.querySelectorAll('.tabs button')].map((b) => b.textContent.trim()).join(' ')`);
@@ -154,7 +256,10 @@ const extras = {
       assert.equal(await toasted(() => clickText("#view button", "Save policy")), "Policy saved");
     }
   },
-  audit: async () => { for (const t of ["Tool calls", "Admin actions"]) { await clickText(".tabs button", t); assert.equal(await settle(), null, `audit tab ${t}`); } },
+  audit: async () => {
+    const text = await viewText();
+    assert.ok(text.includes("Savings") && /saved \$0\.00/.test(text), "the request log shows what each call saved");
+    for (const t of ["Tool calls", "Admin actions"]) { await clickText(".tabs button", t); assert.equal(await settle(), null, `audit tab ${t}`); } },
 };
 
 async function session(label, user, pass, expectNav, shots) {
@@ -231,7 +336,7 @@ try {
   await session("dept_admin", "fin_admin", PW.fin_admin, ALL, true);
   await session("builder", "fin_builder", PW.fin_builder, "chat agents servers systems", false);
   await session("user", "fin_user", PW.fin_user, "chat", false);
-  await session("auditor", "auditor", PW.auditor, "dashboard security audit", true);
+  await session("auditor", "auditor", PW.auditor, "dashboard savings security audit", true);
   await forcedPasswordChange();
   assert.deepEqual(problems, [], "page problems");
   console.log(`\nui smoke test passed. Screenshots: ${out}`);

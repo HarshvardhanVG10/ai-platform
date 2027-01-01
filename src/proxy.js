@@ -14,10 +14,14 @@ import { client } from "./llm.js";
 import { config } from "./config.js";
 import { recordRequest, securityEvent } from "./audit.js";
 import { authenticateKey } from "./systems.js";
-import { resolve, PolicyError, admit, costOf, MAX_OUT, describeError, flushFindings, dlpEvent } from "./gateway.js";
+import { resolve, PolicyError, admit, describeError, flushFindings, dlpEvent, callModel, budgetStatus, fallbackFor } from "./gateway.js";
 import { effectivePolicy } from "./policy.js";
 import { scan, describeFindings } from "./gates.js";
 import { allow, shouldLog } from "./ratelimit.js";
+import {
+  optimizerSettings, Meter, usageCost, addCacheBreakpoints, trimContext, affordableOutput, estTokens, cacheEligible, responseCacheKey, responseCacheGet, responseCachePut,
+} from "./optimizer.js";
+import { systemCapacity } from "./capacity.js";
 
 export const v1 = express.Router();
 
@@ -121,7 +125,7 @@ function sanitize(body) {
     });
   }
 
-  const out = { model: body.model, max_tokens: Math.min(body.max_tokens, MAX_OUT), messages, ...(system !== undefined ? { system } : {}), ...(tools ? { tools } : {}) };
+  const out = { model: body.model, max_tokens: Math.min(body.max_tokens, config.agents.maxOutputTokens), messages, ...(system !== undefined ? { system } : {}), ...(tools ? { tools } : {}) };
   if (body.tool_choice !== undefined) {
     const tc = body.tool_choice;
     if (!["auto", "any", "none", "tool"].includes(tc?.type) || (tc.type === "tool" && typeof tc.name !== "string")) throw bad("invalid tool_choice");
@@ -210,7 +214,8 @@ async function messages(req, res) {
   catch (e) { if (e instanceof Invalid) return apiError(res, e.status ?? 400, e.message); throw e; }
   const { params, stream: wantStream } = parsed;
 
-  const slot = admit(user, req, res);
+  const cap = systemCapacity(system);
+  const slot = admit(user, req, res, cap);
   if (slot.error) { recordRequest(user, { ...base, status: "denied", error: slot.error.message, model: params.model, latency: Date.now() - started }); return apiError(res, slot.error.status, slot.error.message); }
   try { await handle(); } finally { slot.release(); }
 
@@ -229,7 +234,25 @@ async function messages(req, res) {
       return deny(e.message === "Unknown model." ? 404 : e.status, e.message === "Unknown model." ? `model: ${params.model}` : e.message,
         e.kind === "classification" ? { kind: "classification", severity: "warning", gate: "policy", action: "block", detail: { reason: e.message } } : null);
     }
-    const { model } = ctx;
+    let { model } = ctx;
+    const settings = optimizerSettings();
+
+    // A run that has spent its allowance stops here, whatever the framework's own loop decides.
+    const runSpent = db.prepare("SELECT COALESCE(SUM(cost_usd),0) AS s FROM requests WHERE system_id = ? AND run_id = ?").get(system.id, runId).s;
+    if (runSpent >= cap.maxRunUsd) {
+      return deny(429, `This run has reached its cost limit ($${cap.maxRunUsd}). Start a new run, or ask an administrator to raise the limit for this system.`,
+        { kind: "run_limit", severity: "info", gate: "run_cost", action: "block", detail: { limitUsd: cap.maxRunUsd } });
+    }
+
+    // Near a budget limit, a system that opted in is moved to the model's cheaper fallback (same grants and classification rules).
+    let routedFrom = null;
+    if (system.model_fallback && settings.budgetFallbackPct > 0) {
+      const st = budgetStatus(user);
+      if (st.ratio != null && st.ratio >= settings.budgetFallbackPct / 100) {
+        const fb = fallbackFor(user, model, { dataLevel: system.classification });
+        if (fb) { routedFrom = model; model = fb; }
+      }
+    }
     params.model = model.deployment;
 
     const policy = effectivePolicy(user);
@@ -239,46 +262,72 @@ async function messages(req, res) {
     }
     const pending = findings.length ? [dlpEvent("input", findings)] : [];
 
-    let inTok = 0, outTok = 0, status = "ok", errMsg = null, final = null, headersSent = false, aborted = false;
+    // ---- token savings that are decided before the call
+    const meter = new Meter(model, routedFrom);
+    const notes = routedFrom ? ["model-fallback"] : [];
+    if (system.context_trim) { // the system's owner opted in: old tool results are dropped once the conversation is large
+      const t = trimContext(params.messages, settings);
+      if (t.removedTokens) { meter.trimmed(t.removedTokens); notes.push("context-trim"); }
+    }
+    let cacheKey = null, fromCache = false, final = null;
+    if (cacheEligible(params, settings)) {
+      cacheKey = responseCacheKey({ departmentId: user.department_id, policy, params });
+      const hit = responseCacheGet(cacheKey);
+      if (hit) {
+        fromCache = true;
+        final = { id: `msg_cache_${runId.slice(0, 12)}`, type: "message", role: "assistant", model: model.deployment, content: [{ type: "text", text: hit.text }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } };
+        meter.responseCache = usageCost(model, { input_tokens: hit.inputTokens, output_tokens: hit.outputTokens });
+        notes.push("response-cache-hit");
+      }
+    }
+    const allowed = affordableOutput(model, estTokens(JSON.stringify(params.messages).length + JSON.stringify(params.system ?? "").length), budgetStatus(user).remaining);
+    if (allowed < params.max_tokens) { meter.clamped = params.max_tokens; params.max_tokens = allowed; notes.push("max-tokens-clamp"); }
+    if (notes.length) res.setHeader("x-platform-optimizations", notes.join(","));
+
+    let status = "ok", errMsg = null, headersSent = false, aborted = false;
     const buffered = wantStream && policy.bufferOutput;
     const heldEvents = [];
     const sse = (ev) => res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
     const startSse = () => { if (!headersSent) { headersSent = true; res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no", "x-platform-run-id": runId }); } };
 
-    let s;
-    try {
-      s = client.messages.stream(params);
-      res.on("close", () => { if (!res.writableEnded) { aborted = true; s.abort(); } });
-      if (wantStream) {
-        s.on("streamEvent", (ev) => { if (buffered) heldEvents.push(ev); else { startSse(); sse(ev); } });
+    if (!fromCache) {
+      let s;
+      try {
+        res.on("close", () => { if (!res.writableEnded) { aborted = true; s?.abort(); } });
+        final = await callModel(addCacheBreakpoints(params, settings), {
+          register: (st) => { s = st; },
+          ...(wantStream ? { onStreamEvent: (ev) => { if (buffered) heldEvents.push(ev); else { startSse(); sse(ev); } } } : {}),
+        });
+        meter.add(final.usage ?? {});
+      } catch (e) {
+        status = "error"; errMsg = aborted ? "aborted by client" : describeError(e);
       }
-      final = await s.finalMessage();
-      const u = final.usage ?? {};
-      inTok = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0); // cached reads are counted in full: budgets err on the safe side
-      outTok = u.output_tokens ?? 0;
-    } catch (e) {
-      status = "error"; errMsg = aborted ? "aborted by client" : describeError(e);
     }
 
     // ---- output gate: buffered responses (non-streaming, or streaming with bufferOutput) can be redacted or withheld
-    let replacement = null;
+    let replacement = null, clean = true;
     if (final) {
       const texts = final.content.filter((b) => b.type === "text");
-      const enforce = !wantStream || buffered;
+      const enforce = !wantStream || buffered || fromCache;
       const effective = enforce ? policy : Object.fromEntries(Object.entries(policy).map(([k, x]) => [k, typeof x === "string" ? (x === "off" ? "off" : "flag") : x]));
       const results = texts.map((b) => scan(b.text, effective));
       const all = results.flatMap((r) => r.findings);
-      if (all.length) pending.push(dlpEvent(enforce ? "output" : "output_streamed", all));
+      if (all.length) { pending.push(dlpEvent(enforce ? "output" : "output_streamed", all)); clean = false; }
       if (enforce && results.some((r) => r.blocked)) { status = "error"; errMsg = "Response withheld by data-loss prevention policy"; final = null; }
       else if (enforce && results.some((r) => r.changed)) {
         let i = 0;
         replacement = { ...final, content: final.content.map((b) => (b.type === "text" ? { ...b, text: results[i++].text } : b)) };
       }
     }
+    if (status === "ok" && !fromCache && cacheKey && clean && final?.stop_reason === "end_turn" && final.content.every((b) => b.type === "text")) {
+      responseCachePut(cacheKey, { departmentId: user.department_id, model: model.deployment, text: final.content.map((b) => b.text).join(""), inTok: meter.input, outTok: meter.output, ttlMinutes: settings.responseCacheTtlMinutes });
+    }
 
-    if (aborted && inTok === 0) inTok = Math.ceil(JSON.stringify(params.messages).length / 4); // usage only arrives with the final message
-    const cost = costOf(model, inTok, outTok);
-    const requestId = recordRequest(user, { ...base, status, error: errMsg, model: model.deployment, inTok, outTok, cost, latency: Date.now() - started });
+    if (aborted && meter.calls === 0) meter.add({ input_tokens: Math.ceil(JSON.stringify(params.messages).length / 4) }); // usage only arrives with the final message
+    const requestId = recordRequest(user, {
+      ...base, status, error: errMsg, model: model.deployment, inTok: meter.input, outTok: meter.output, cost: meter.cost, latency: Date.now() - started,
+      cacheRead: meter.cacheRead, cacheWrite: meter.cacheWrite, saved: meter.saved, savings: meter.savings(), routedFrom: routedFrom?.deployment ?? null, steps: meter.calls, cacheHit: fromCache,
+    });
     flushFindings(user, requestId, pending, runId);
     if (!res.headersSent) res.setHeader("x-platform-request-id", requestId);
 
@@ -288,7 +337,8 @@ async function messages(req, res) {
       return apiError(res, errMsg.startsWith("Response withheld") ? 403 : 502, errMsg);
     }
     if (!wantStream) return res.json(replacement ?? final);
-    if (buffered) { startSse(); for (const ev of replacement ? synthesizeEvents(replacement) : heldEvents) sse(ev); }
+    if (fromCache) { startSse(); for (const ev of synthesizeEvents(replacement ?? final)) sse(ev); }
+    else if (buffered) { startSse(); for (const ev of replacement ? synthesizeEvents(replacement) : heldEvents) sse(ev); }
     res.end();
   }
 }

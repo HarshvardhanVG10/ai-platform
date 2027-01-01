@@ -22,6 +22,7 @@ A governed AI gateway for the enterprise. Every model call and every tool call g
 | **Data classification**: models are approved up to a level (`public` < `internal` < `confidential` < `restricted`), tool servers declare the sensitivity of what they return, departments have a clearance. Data cannot flow to a model approved for less. | Models, MCP servers, Departments |
 | **MCP registry**: versions, approval, tool list **pinned** at approval, destructive tools off by default, per-tool exposure, credentials stored encrypted and injected by the gateway | MCP servers, Approvals |
 | **Agents**: builders propose (prompt + model + tools), others approve; every change is kept and reversible | Agents, Approvals |
+| **Token savings and agent capacity**: prompt caching, context trimming, a cheaper fallback model near budget limits, an optional response cache; agents run up to 100 tool steps with parallel tools inside per-run cost, time and step limits. See [docs/TOKEN-SAVINGS-AND-CAPACITY.md](docs/TOKEN-SAVINGS-AND-CAPACITY.md) | Savings, Agents |
 | **External agentic systems**: register a LangGraph/CrewAI/custom system, get it approved, issue API keys, and it calls a governed Anthropic-compatible API with run-level tracing. See [docs/AGENTIC-SYSTEMS.md](docs/AGENTIC-SYSTEMS.md) | Systems, `POST /v1/messages` |
 | **Gateway**: rate limit → policy → classification → budget → input gate → model (+ tool loop with gates) → audit | `src/gateway.js` |
 | **Budgets** per user, team, department and system, enforced before and during a request | Teams, Users, Departments |
@@ -47,6 +48,7 @@ npm test                  # everything below (no credentials, no cost: a mock mo
 npm run test:unit         # encryption, egress policy, DLP detectors, audit chain (incl. tampering)
 npm run test:e2e          # the original end-to-end flow: auth, policy, budgets, approvals, tools, audit
 npm run test:enterprise   # departments, classification, credentials, DLP gates, systems + compatible API, audit tampering
+npm run test:optimizer    # token savings and agent capacity: caching, trimming, fallback model, run limits, parallel tools
 npm run test:production   # refuses insecure start; TLS, HSTS, __Host- cookies, forced password change, egress (needs openssl)
 npm run test:ui           # drives every screen for every role in a headless Edge/Chrome; skipped if no browser is installed
 ```
@@ -61,7 +63,7 @@ npm run test:ui           # drives every screen for every role in a headless Edg
 
 ## Cost accuracy
 
-Cost = tokens × the per-million prices you set under *Models & pricing*. Starting prices are guesses from the model name; **set them to match your invoice**. Prompt-cache discounts are not modelled (cached tokens are counted in full, so reported cost errs high), and a response the user cancels mid-stream is not billed in the log even though the provider may charge for the tokens produced.
+Cost = tokens × the per-million prices you set under *Models & pricing*. Starting prices are guesses from the model name; **set them to match your invoice**. Prompt-cache reads and writes are priced the way Anthropic bills them (0.1x and 1.25x; check your invoice), and every request records what caching, context trimming and the fallback model saved. See [docs/TOKEN-SAVINGS-AND-CAPACITY.md](docs/TOKEN-SAVINGS-AND-CAPACITY.md). A response the user cancels mid-stream is not billed in the log even though the provider may charge for the tokens produced.
 
 ## Security notes
 
@@ -97,5 +99,5 @@ src/db.js            SQLite schema + numbered migrations
 src/seed.js          first-run admin, department, team, models
 public/              UI
 test/                unit, end-to-end, enterprise and production suites
-docs/                ENTERPRISE-READINESS, OPERATIONS, AGENTIC-SYSTEMS
+docs/                ENTERPRISE-READINESS, OPERATIONS, AGENTIC-SYSTEMS, TOKEN-SAVINGS-AND-CAPACITY
 ```

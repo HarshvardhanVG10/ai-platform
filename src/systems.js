@@ -11,6 +11,8 @@ import { requireRole } from "./auth.js";
 import { BUILD_ROLES, MANAGE_ROLES, deptScope, inScope, autoApprove, canDecide } from "./authz.js";
 import { parseLevel, levelName } from "./policy.js";
 import { spentByUser } from "./gateway.js";
+import { systemCapacity } from "./capacity.js";
+import { config } from "./config.js";
 import { HttpError, bad, must, str, money, slugify, guarded, newRouter } from "./http.js";
 
 export const systemsRouter = newRouter();
@@ -29,6 +31,12 @@ function systemView(s) {
     id: s.id, name: s.name, description: s.description, framework: s.framework, repoUrl: s.repo_url, owner: owner?.username ?? null,
     departmentId: s.department_id, teamId: s.team_id, classification: levelName(s.classification), status: s.status,
     serviceAccount: svc?.username ?? null, monthlyBudgetUsd: svc?.monthly_budget_usd ?? null, spentUsd: s.service_user_id ? spentByUser(s.service_user_id) : 0,
+    capacity: {
+      ratePerMin: s.rate_limit_per_min, maxConcurrent: s.max_concurrent, maxRunUsd: s.max_run_usd,
+      contextTrim: !!s.context_trim, modelFallback: !!s.model_fallback,
+      effective: systemCapacity(s),
+      ceilings: { ratePerMin: config.systemLimits.maxRatePerMin, maxConcurrent: config.systemLimits.maxConcurrent, maxRunUsd: config.agents.maxRunUsd },
+    },
     keys: db.prepare("SELECT * FROM api_keys WHERE system_id = ? ORDER BY id DESC").all(s.id).map(keyView),
   };
 }
@@ -85,6 +93,34 @@ build.post("/", (req, res) => {
   res.status(201).json({ id, status });
 });
 
+/**
+ * Capacity of a system. How hard it may hit the platform (requests per minute, parallel calls, spend per run) is a department or
+ * platform admin decision, always inside the platform ceilings. Whether it opts in to context trimming or the cheaper fallback
+ * model is the owner's choice: both only ever reduce cost and neither widens access.
+ */
+function applyCapacity(user, s, c) {
+  if (!c || typeof c !== "object" || Array.isArray(c)) throw bad("capacity must be an object");
+  const limitKeys = ["ratePerMin", "maxConcurrent", "maxRunUsd"].filter((k) => k in c);
+  if (limitKeys.length && user.role !== "admin" && user.role !== "dept_admin") throw new HttpError(403, "Request limits are set by a department or platform admin");
+  const whole = (k, max) => {
+    if (c[k] === null) return null;
+    if (!Number.isInteger(c[k]) || c[k] < 1 || c[k] > max) throw bad(`${k} must be a whole number from 1 to ${max}`);
+    return c[k];
+  };
+  if ("ratePerMin" in c) db.prepare("UPDATE systems SET rate_limit_per_min = ? WHERE id = ?").run(whole("ratePerMin", config.systemLimits.maxRatePerMin), s.id);
+  if ("maxConcurrent" in c) db.prepare("UPDATE systems SET max_concurrent = ? WHERE id = ?").run(whole("maxConcurrent", config.systemLimits.maxConcurrent), s.id);
+  if ("maxRunUsd" in c) {
+    const n = c.maxRunUsd;
+    if (n !== null && (typeof n !== "number" || !(n > 0) || n > config.agents.maxRunUsd)) throw bad(`maxRunUsd must be more than 0 and at most ${config.agents.maxRunUsd}`);
+    db.prepare("UPDATE systems SET max_run_usd = ? WHERE id = ?").run(n, s.id);
+  }
+  for (const [k, col] of [["contextTrim", "context_trim"], ["modelFallback", "model_fallback"]]) {
+    if (!(k in c)) continue;
+    if (typeof c[k] !== "boolean") throw bad(`${k} must be true or false`);
+    db.prepare(`UPDATE systems SET ${col} = ? WHERE id = ?`).run(c[k] ? 1 : 0, s.id);
+  }
+}
+
 build.patch("/:id", (req, res) => {
   const s = modifiable(req.user, req.params.id);
   const b = req.body ?? {};
@@ -101,6 +137,7 @@ build.patch("/:id", (req, res) => {
       db.prepare("UPDATE systems SET classification = ? WHERE id = ?").run(c, s.id);
     }
     if ("monthlyBudgetUsd" in b) db.prepare("UPDATE users SET monthly_budget_usd = ? WHERE id = ?").run(money(b.monthlyBudgetUsd, "monthlyBudgetUsd"), s.service_user_id);
+    if (b.capacity !== undefined) applyCapacity(req.user, s, b.capacity);
     if (reapprove && !autoApprove(req.user)) db.prepare("UPDATE systems SET status = 'pending', decided_by = NULL, decided_at = NULL WHERE id = ?").run(s.id);
     db.prepare("UPDATE systems SET updated_at = ? WHERE id = ?").run(now(), s.id);
   });
@@ -164,7 +201,7 @@ read.get("/:id/runs", (req, res) => {
   const since = new Date(Date.now() - Math.min(Math.max(parseInt(req.query.days) || 7, 1), 90) * 86400_000).toISOString();
   res.json(db.prepare(
     `SELECT run_id AS runId, COUNT(*) AS calls, SUM(status='error') AS errors, SUM(status='denied') AS denied, SUM(tool_calls) AS toolCalls,
-            SUM(input_tokens) AS inputTokens, SUM(output_tokens) AS outputTokens, ROUND(SUM(cost_usd), 6) AS costUsd,
+            SUM(input_tokens) AS inputTokens, SUM(output_tokens) AS outputTokens, ROUND(SUM(cost_usd), 6) AS costUsd, ROUND(SUM(saved_usd), 6) AS savedUsd, SUM(cache_read_tokens) AS cacheReadTokens,
             MIN(ts) AS startedAt, MAX(ts) AS lastAt
      FROM requests WHERE system_id = ? AND run_id IS NOT NULL AND ts >= ? GROUP BY run_id ORDER BY MAX(ts) DESC LIMIT 100`,
   ).all(s.id, since));
@@ -189,6 +226,7 @@ export function authenticateKey(raw) {
   if (!m) return { reason: "malformed_key" };
   const row = db.prepare(
     `SELECT k.id AS key_id, k.key_hash, k.expires_at, k.revoked_at, k.last_used_at, s.id AS system_id, s.name AS system_name, s.status, s.classification,
+            s.rate_limit_per_min, s.max_concurrent, s.max_run_usd, s.context_trim, s.model_fallback,
             u.id, u.username, u.role, u.team_id, u.department_id, u.monthly_budget_usd, u.active, t.name AS team_name, d.name AS department_name
      FROM api_keys k JOIN systems s ON s.id = k.system_id JOIN users u ON u.id = s.service_user_id
      LEFT JOIN teams t ON t.id = u.team_id LEFT JOIN departments d ON d.id = u.department_id
@@ -202,6 +240,9 @@ export function authenticateKey(raw) {
   if (row.status !== "approved") return { reason: `system_${row.status}` };
   if (!row.active) return { reason: "inactive_account" };
   if (!row.last_used_at || Date.now() - Date.parse(row.last_used_at) > 60_000) db.prepare("UPDATE api_keys SET last_used_at = ? WHERE id = ?").run(now(), row.key_id);
-  const { key_id, key_hash, expires_at, revoked_at, last_used_at, status, active, ...user } = row;
-  return { user, system: { id: row.system_id, name: row.system_name, classification: row.classification }, keyId: key_id };
+  const { key_id, key_hash, expires_at, revoked_at, last_used_at, status, active, rate_limit_per_min, max_concurrent, max_run_usd, context_trim, model_fallback, ...user } = row;
+  return {
+    user, keyId: key_id,
+    system: { id: row.system_id, name: row.system_name, classification: row.classification, rate_limit_per_min, max_concurrent, max_run_usd, context_trim, model_fallback },
+  };
 }

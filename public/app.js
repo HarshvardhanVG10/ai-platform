@@ -45,6 +45,7 @@ const ICONS = {
   systems: "M9 3v2M15 3v2M9 19v2M15 19v2M3 9h2M3 15h2M19 9h2M19 15h2M7 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM10 10h4v4h-4z",
   security: "M12 2 4 5v6c0 5 3.4 9.3 8 11 4.6-1.7 8-6 8-11V5zM9 12l2 2 4-4",
   password: "M7 11V8a5 5 0 0 1 10 0v3M5 11h14v10H5zM12 15v2",
+  savings: "M12 2v20M17 6H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6",
 };
 function icon(name) { const s = document.createElement("span"); s.innerHTML = `<svg viewBox="0 0 24 24"><path d="${ICONS[name] ?? ""}"/></svg>`; return s.firstChild; }
 const usd = (n) => (n == null ? "—" : n !== 0 && n < 0.01 ? "$" + n.toFixed(4) : "$" + n.toFixed(2));
@@ -165,6 +166,7 @@ const NAV = [
   ["systems", "Systems", R.build],
   ["--", "Govern", R.observe],
   ["dashboard", "Dashboard", R.observe],
+  ["savings", "Savings", R.observe],
   ["approvals", "Approvals", R.manage],
   ["departments", "Departments", R.manage],
   ["teams", "Teams & policy", R.manage],
@@ -247,6 +249,17 @@ function md(text) {
   return esc(text).split(/```(?:[\w+-]*\n)?/).map((p, i) => i % 2
     ? `<pre><code>${p.replace(/\n$/, "")}</code></pre>`
     : p.replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")).join("");
+}
+
+/** The line under the composer once a reply is complete: tokens and cost, then what was saved, cache use, steps and any platform notices. Plain text only. */
+function doneSummary(d, notice) {
+  const u = d.usage ?? {};
+  const parts = [`${num(u.input)} in / ${num(u.output)} out tokens · ${usd(u.costUsd)}`];
+  if (d.cached) parts.push("answered from cache");
+  if (u.savedUsd > 0) parts.push(`saved ${usd(u.savedUsd)}${u.cacheReadTokens > 0 ? ` (${num(u.cacheReadTokens)} tokens read from cache)` : ""}`);
+  if (u.steps > 1) parts.push(`${u.steps} steps`);
+  if (notice) parts.push(notice);
+  return parts.join(" · ");
 }
 
 views.chat = async (root) => {
@@ -342,7 +355,7 @@ views.chat = async (root) => {
           else if (ev === "tool") toolsBox.append(h("span", { class: "pill " + (data.ok ? "ok" : "bad") }, `🔧 ${data.name} ${data.ok ? "✓" : "✗"}`));
           else if (ev === "notice") notice += (notice ? " · " : "") + data.text;
           else if (ev === "error") throw new Error(data.error);
-          else if (ev === "done") meta.textContent = `${num(data.usage.input)} in / ${num(data.usage.output)} out tokens · ${usd(data.usage.costUsd)}${notice ? " · " + notice : ""}`;
+          else if (ev === "done") meta.textContent = doneSummary(data, notice);
         }
       }
     } catch (e) {
@@ -352,6 +365,7 @@ views.chat = async (root) => {
       else { c.messages.pop(); input.value = text; }
       controller = null; save(); busy(false);
       if (!acc && !failed) render();
+      if (notice && !meta.textContent) meta.textContent = notice; // the run ended without a "done" event: still say why
       window.refreshMeter?.();
     }
   }

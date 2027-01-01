@@ -15,6 +15,13 @@ function int(name, dflt) {
   if (!/^\d+$/.test(v)) fail(`${name} must be a non-negative whole number (got "${v}")`);
   return Number(v);
 }
+/** A non-negative decimal such as a dollar amount. */
+function num(name, dflt) {
+  const v = trimmed(name);
+  if (v === "") return dflt;
+  if (!/^\d+(\.\d+)?$/.test(v)) fail(`${name} must be a non-negative number (got "${v}")`);
+  return Number(v);
+}
 function flag(name, dflt) {
   const v = trimmed(name).toLowerCase();
   if (v === "") return dflt;
@@ -87,11 +94,40 @@ export const config = {
   maxConcurrentStreams: int("MAX_CONCURRENT_STREAMS", 4),
   proxyAllowMedia: flag("PROXY_ALLOW_MEDIA", false),   // images through the compatible API (base64 only)
 
+  // ---- token savings. These are the starting values; a platform admin can change them at runtime (Savings & limits screen).
+  optimizer: {
+    promptCaching: flag("OPT_PROMPT_CACHING", true),                       // mark the stable part of each request for the provider to cache (about 90% cheaper on re-reads)
+    toolResultMaxChars: int("OPT_TOOL_RESULT_MAX_CHARS", 20000),           // longer tool results are cut (head and tail kept) before the model sees them
+    contextTrim: flag("OPT_CONTEXT_TRIM", true),                           // in long agent runs, drop old tool results once the conversation is large
+    contextSoftTokens: int("OPT_CONTEXT_SOFT_TOKENS", 60000),
+    keepRecentToolTurns: int("OPT_KEEP_RECENT_TOOL_TURNS", 3),
+    budgetFallbackPct: int("OPT_BUDGET_FALLBACK_PCT", 80),                 // at this % of a budget, use the model's cheaper fallback (0 = never)
+    responseCache: flag("OPT_RESPONSE_CACHE", false),                      // OFF by default: it stores model output at rest, which is a data-governance decision
+    responseCacheTtlMinutes: int("OPT_RESPONSE_CACHE_TTL_MINUTES", 60),
+  },
+
+  // ---- agent capacity. "default" is what an agent gets and what a builder may set; "max" is the ceiling a department or platform admin may raise it to.
+  agents: {
+    defaultSteps: int("AGENT_DEFAULT_STEPS", 25), maxSteps: int("AGENT_MAX_STEPS", 100),
+    defaultRunUsd: num("AGENT_DEFAULT_RUN_USD", 1), maxRunUsd: num("AGENT_MAX_RUN_USD", 10),
+    defaultSeconds: int("AGENT_DEFAULT_SECONDS", 300), maxSeconds: int("AGENT_MAX_SECONDS", 900),
+    defaultOutputTokens: int("MAX_OUTPUT_TOKENS", 8000), maxOutputTokens: int("AGENT_MAX_OUTPUT_TOKENS", 32000),
+    parallelTools: Math.max(1, int("AGENT_PARALLEL_TOOLS", 4)),
+    maxContinuations: int("AGENT_MAX_CONTINUATIONS", 3),                   // automatic "continue" when an answer is cut off by the output limit
+  },
+  systemLimits: { maxRatePerMin: int("SYSTEM_MAX_RATE_PER_MIN", 600), maxConcurrent: int("SYSTEM_MAX_CONCURRENT", 32) },
+
   // ---- misc
   mockLlm: flag("MOCK_LLM", false),
   dbFile: trimmed("DB_FILE") || "data/platform.db",
   requireFourEyes: flag("REQUIRE_FOUR_EYES", isProd),  // nobody approves their own submission (break-glass: platform admin)
 };
+
+for (const [d, m, name] of [["defaultSteps", "maxSteps", "AGENT_DEFAULT_STEPS"], ["defaultRunUsd", "maxRunUsd", "AGENT_DEFAULT_RUN_USD"], ["defaultSeconds", "maxSeconds", "AGENT_DEFAULT_SECONDS"], ["defaultOutputTokens", "maxOutputTokens", "MAX_OUTPUT_TOKENS"]]) {
+  if (!(config.agents[d] > 0)) fail(`${name} must be greater than 0`);
+  if (config.agents[d] > config.agents[m]) fail(`${name} (${config.agents[d]}) cannot exceed its ceiling (${config.agents[m]})`);
+}
+if (config.optimizer.budgetFallbackPct > 99) fail("OPT_BUDGET_FALLBACK_PCT must be between 0 and 99");
 
 /** Things that must be true before a production instance may start. Returns human-readable problems. */
 export function productionProblems(c = config) {

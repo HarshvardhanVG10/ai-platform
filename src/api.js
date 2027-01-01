@@ -12,6 +12,8 @@ import { HttpError, bad, must, forbidden, notFound, str, money, price, ids, slug
 import { systemsRouter } from "./systems.js";
 import { allow } from "./ratelimit.js";
 import { config } from "./config.js";
+import { effectiveLimits, parseLimits, limitsJson, limitBounds } from "./capacity.js";
+import { optimizerSettings, parseOptimizerSettings, OPTIMIZER_KEYS, responseCachePurge, responseCacheStats, promptCachingAvailable } from "./optimizer.js";
 
 export const api = express.Router();
 const admin = express.Router();        // every route on this router goes through guarded(...)
@@ -76,6 +78,9 @@ function agentView(a, user) {
     status: a.status, version: a.version, owner: owner?.username ?? null, departmentId: a.department_id,
     serverIds: links("agent_servers", "agent_id", a.id, "server_id"),
     canEdit: canEditAgent(user, a),
+    // null = the platform default. "effective" is what a run actually gets after the platform ceilings.
+    limits: { maxSteps: a.max_steps, maxRunUsd: a.max_run_usd, maxSeconds: a.max_seconds, maxOutputTokens: a.max_output_tokens },
+    effectiveLimits: (({ maxSteps, maxRunUsd, maxSeconds, maxOutputTokens }) => ({ maxSteps, maxRunUsd, maxSeconds, maxOutputTokens }))(effectiveLimits(a)),
   };
 }
 
@@ -97,7 +102,7 @@ const serverVisible = (user, serverId) => user.role === "admin" || !!db.prepare(
   "SELECT 1 FROM mcp_servers WHERE id = ? AND (department_id = ? OR id IN (SELECT server_id FROM dept_servers WHERE department_id = ?))",
 ).get(serverId, user.department_id ?? -1, user.department_id ?? -1);
 
-function readAgentBody(user, b) {
+function readAgentBody(user, b, current = null) {
   const modelId = Number(b.modelId);
   const model = must(db.prepare("SELECT * FROM models WHERE id = ?").get(modelId), "model");
   if (user.role !== "admin" && !db.prepare("SELECT 1 FROM dept_models WHERE department_id = ? AND model_id = ?").get(user.department_id ?? -1, modelId)) {
@@ -116,17 +121,26 @@ function readAgentBody(user, b) {
   if (scan(systemPrompt, { secret: "block", pii: "off", contact: "off", injection: "off" }).blocked) {
     throw bad("The system prompt appears to contain a credential or secret. Remove it; give tools their credentials through the MCP server settings instead.");
   }
+  let limits;
+  try { limits = parseLimits(b.limits, user, current); } catch (e) { throw bad(e.message); }
   return {
     name: str(b.name, "name", { max: 60 }), description: str(b.description, "description", { min: 0, max: 400, optional: true }) ?? "",
-    systemPrompt, modelId, serverIds,
+    systemPrompt, modelId, serverIds, limits,
   };
 }
+
+/** Run limits for builders and admins filling in the agent form: the defaults, and the ceilings only an admin may go up to. */
+api.get("/capacity", requireRole(...BUILD_ROLES), (req, res) => res.json({
+  agents: limitBounds(), canRaiseAbove: req.user.role === "admin" || req.user.role === "dept_admin" ? "ceiling" : "default",
+  parallelTools: config.agents.parallelTools, systems: { maxRatePerMin: config.systemLimits.maxRatePerMin, maxConcurrent: config.systemLimits.maxConcurrent, maxRunUsd: config.agents.maxRunUsd },
+}));
+const limitCols = (a) => [a.limits.max_steps, a.limits.max_run_usd, a.limits.max_seconds, a.limits.max_output_tokens];
 
 function snapshotAgent(agentId, by) {
   const a = db.prepare("SELECT * FROM agents WHERE id = ?").get(agentId);
   db.prepare(
-    `INSERT INTO agent_versions (agent_id, version, name, description, system_prompt, model_id, server_ids_json, changed_by, created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
-  ).run(a.id, a.version, a.name, a.description, a.system_prompt, a.model_id, JSON.stringify(links("agent_servers", "agent_id", a.id, "server_id")), by, now());
+    `INSERT INTO agent_versions (agent_id, version, name, description, system_prompt, model_id, server_ids_json, changed_by, created_at, limits_json) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+  ).run(a.id, a.version, a.name, a.description, a.system_prompt, a.model_id, JSON.stringify(links("agent_servers", "agent_id", a.id, "server_id")), by, now(), limitsJson(a));
 }
 
 api.post("/agents", requireRole(...BUILD_ROLES), (req, res) => {
@@ -135,29 +149,29 @@ api.post("/agents", requireRole(...BUILD_ROLES), (req, res) => {
   const status = autoApprove(req.user) ? "approved" : "pending";
   const id = tx(() => {
     const r = db.prepare(
-      "INSERT INTO agents (name, description, system_prompt, model_id, owner_id, department_id, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-    ).run(a.name, a.description, a.systemPrompt, a.modelId, req.user.id, req.user.department_id ?? defaultDepartmentId(), status, now(), now());
+      "INSERT INTO agents (name, description, system_prompt, model_id, owner_id, department_id, status, created_at, updated_at, max_steps, max_run_usd, max_seconds, max_output_tokens) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    ).run(a.name, a.description, a.systemPrompt, a.modelId, req.user.id, req.user.department_id ?? defaultDepartmentId(), status, now(), now(), ...limitCols(a));
     const id = Number(r.lastInsertRowid);
     setLinks("agent_servers", "agent_id", id, "server_id", a.serverIds);
     snapshotAgent(id, req.user.username);
     return id;
   });
-  logEvent(req.user.username, "agent.create", a.name, { status }, req.user.department_id ?? defaultDepartmentId());
+  logEvent(req.user.username, "agent.create", a.name, { status, limits: a.limits }, req.user.department_id ?? defaultDepartmentId());
   res.status(201).json({ id, status });
 });
 
 api.patch("/agents/:id", requireRole(...BUILD_ROLES), (req, res) => {
   const cur = editableAgent(req.user, req.params.id);
-  const a = readAgentBody(req.user, { ...agentView(cur, req.user), ...req.body });
+  const a = readAgentBody(req.user, { ...agentView(cur, req.user), ...req.body }, cur);
   // Any change by someone who cannot self-approve sends the agent back through approval.
   const status = autoApprove(req.user) ? cur.status : "pending";
   tx(() => {
-    db.prepare("UPDATE agents SET name=?, description=?, system_prompt=?, model_id=?, status=?, version=version+1, updated_at=? WHERE id=?")
-      .run(a.name, a.description, a.systemPrompt, a.modelId, status, now(), cur.id);
+    db.prepare("UPDATE agents SET name=?, description=?, system_prompt=?, model_id=?, status=?, version=version+1, updated_at=?, max_steps=?, max_run_usd=?, max_seconds=?, max_output_tokens=? WHERE id=?")
+      .run(a.name, a.description, a.systemPrompt, a.modelId, status, now(), ...limitCols(a), cur.id);
     setLinks("agent_servers", "agent_id", cur.id, "server_id", a.serverIds);
     snapshotAgent(cur.id, req.user.username);
   });
-  logEvent(req.user.username, "agent.update", a.name, { status, version: cur.version + 1 }, cur.department_id);
+  logEvent(req.user.username, "agent.update", a.name, { status, version: cur.version + 1, limits: a.limits }, cur.department_id);
   res.json({ ok: true, status });
 });
 
@@ -170,15 +184,15 @@ api.delete("/agents/:id", requireRole(...BUILD_ROLES), (req, res) => {
 
 api.get("/agents/:id/versions", requireRole(...BUILD_ROLES), (req, res) => {
   const cur = editableAgent(req.user, req.params.id);
-  res.json(db.prepare("SELECT version, name, description, system_prompt AS systemPrompt, model_id AS modelId, server_ids_json, changed_by AS changedBy, created_at AS createdAt FROM agent_versions WHERE agent_id = ? ORDER BY version DESC").all(cur.id)
-    .map(({ server_ids_json, ...r }) => ({ ...r, serverIds: JSON.parse(server_ids_json) })));
+  res.json(db.prepare("SELECT version, name, description, system_prompt AS systemPrompt, model_id AS modelId, server_ids_json, limits_json, changed_by AS changedBy, created_at AS createdAt FROM agent_versions WHERE agent_id = ? ORDER BY version DESC").all(cur.id)
+    .map(({ server_ids_json, limits_json, ...r }) => ({ ...r, serverIds: JSON.parse(server_ids_json), limits: parseJson(limits_json) })));
 });
 
 /** Restores an earlier version as a NEW version (history is never rewritten) and sends it through the normal approval rule. */
 api.post("/agents/:id/rollback", requireRole(...BUILD_ROLES), (req, res) => {
   const cur = editableAgent(req.user, req.params.id);
   const old = must(db.prepare("SELECT * FROM agent_versions WHERE agent_id = ? AND version = ?").get(cur.id, Number(req.body?.version)), "version");
-  const a = readAgentBody(req.user, { name: old.name, description: old.description, systemPrompt: old.system_prompt, modelId: old.model_id, serverIds: JSON.parse(old.server_ids_json).filter((id) => db.prepare("SELECT 1 AS x FROM mcp_servers WHERE id = ?").get(id)) });
+  const a = readAgentBody(req.user, { name: old.name, description: old.description, systemPrompt: old.system_prompt, modelId: old.model_id, serverIds: JSON.parse(old.server_ids_json).filter((id) => db.prepare("SELECT 1 AS x FROM mcp_servers WHERE id = ?").get(id)), limits: agentView(cur, req.user).limits }, cur);
   const status = autoApprove(req.user) ? cur.status : "pending";
   tx(() => {
     db.prepare("UPDATE agents SET name=?, description=?, system_prompt=?, model_id=?, status=?, version=version+1, updated_at=? WHERE id=?")
@@ -635,7 +649,7 @@ manage.patch("/users/:id", async (req, res) => {
 });
 
 // ================================================================================================= models & pricing
-const modelView = (m) => ({ id: m.id, deployment: m.deployment, label: m.label, inputPrice: m.input_price_per_mtok, outputPrice: m.output_price_per_mtok, enabled: !!m.enabled, maxClassification: levelName(m.max_classification) });
+const modelView = (m) => ({ id: m.id, deployment: m.deployment, label: m.label, inputPrice: m.input_price_per_mtok, outputPrice: m.output_price_per_mtok, enabled: !!m.enabled, maxClassification: levelName(m.max_classification), fallbackModelId: m.fallback_model_id });
 manage.get("/models", (req, res) => {
   const scope = deptScope(req.user);
   const rows = scope === null
@@ -662,11 +676,20 @@ platform.patch("/models/:id", (req, res) => {
     ).all(m.id, newMax);
     if (clash.length) throw bad(`Agents would break: ${clash.map((c) => c.name).join(", ")} use tool servers above ${levelName(newMax)}. Change those agents first.`);
   }
-  db.prepare("UPDATE models SET label = ?, input_price_per_mtok = ?, output_price_per_mtok = ?, enabled = ?, max_classification = ? WHERE id = ?").run(
-    b.label !== undefined ? str(b.label, "label", { max: 100 }) : m.label,
-    b.inputPrice !== undefined ? price(b.inputPrice, "inputPrice") : m.input_price_per_mtok,
-    b.outputPrice !== undefined ? price(b.outputPrice, "outputPrice") : m.output_price_per_mtok,
-    b.enabled !== undefined ? (b.enabled ? 1 : 0) : m.enabled, newMax, m.id,
+  const inPrice = b.inputPrice !== undefined ? price(b.inputPrice, "inputPrice") : m.input_price_per_mtok;
+  const outPrice = b.outputPrice !== undefined ? price(b.outputPrice, "outputPrice") : m.output_price_per_mtok;
+  let fallbackId = m.fallback_model_id;
+  if ("fallbackModelId" in b) {
+    fallbackId = b.fallbackModelId == null ? null : Number(b.fallbackModelId);
+    if (fallbackId !== null) {
+      const fb = must(db.prepare("SELECT * FROM models WHERE id = ?").get(fallbackId), "fallback model");
+      if (fb.id === m.id) throw bad("A model cannot be its own fallback");
+      if (fb.input_price_per_mtok + fb.output_price_per_mtok >= inPrice + outPrice) throw bad("The fallback must be cheaper than the model it stands in for");
+    }
+  }
+  db.prepare("UPDATE models SET label = ?, input_price_per_mtok = ?, output_price_per_mtok = ?, enabled = ?, max_classification = ?, fallback_model_id = ? WHERE id = ?").run(
+    b.label !== undefined ? str(b.label, "label", { max: 100 }) : m.label, inPrice, outPrice,
+    b.enabled !== undefined ? (b.enabled ? 1 : 0) : m.enabled, newMax, v(fallbackId), m.id,
   );
   logEvent(req.user.username, "model.update", m.deployment, b);
   res.json({ ok: true });
@@ -682,6 +705,55 @@ platform.put("/policy", (req, res) => {
   setSetting("dlp_policy", p, req.user.username);
   logEvent(req.user.username, "policy.update", "dlp", p);
   res.json({ ok: true, effective: globalPolicy() });
+});
+
+// ================================================================================================= token savings & capacity
+platform.get("/optimizer", (_req, res) => res.json({
+  settings: optimizerSettings(), defaults: config.optimizer, cache: responseCacheStats(), promptCachingAvailable: promptCachingAvailable(),
+  agentLimits: limitBounds(), systemLimits: { maxRatePerMin: config.systemLimits.maxRatePerMin, maxConcurrent: config.systemLimits.maxConcurrent, maxRunUsd: config.agents.maxRunUsd },
+  note: "The response cache is off by default because it keeps model output at rest (encrypted, expiring). Turning it off deletes what it holds.",
+}));
+platform.put("/optimizer", (req, res) => {
+  let next;
+  try { next = parseOptimizerSettings(req.body?.settings); } catch (e) { throw bad(e.message); }
+  if (!Object.keys(next).length) throw bad("Nothing to change");
+  const before = optimizerSettings();
+  const saved = { ...(getSetting("optimizer") ?? {}), ...next };
+  setSetting("optimizer", Object.fromEntries(Object.entries(saved).filter(([k]) => OPTIMIZER_KEYS.includes(k))), req.user.username);
+  const purged = before.responseCache && next.responseCache === false ? responseCachePurge() : 0;
+  logEvent(req.user.username, "optimizer.update", null, { ...next, purgedCachedAnswers: purged }, null);
+  res.json({ ok: true, settings: optimizerSettings(), purgedCachedAnswers: purged });
+});
+platform.post("/optimizer/cache/purge", (req, res) => {
+  const purged = responseCachePurge();
+  logEvent(req.user.username, "optimizer.cache.purge", null, { purged }, null);
+  res.json({ ok: true, purged });
+});
+
+observe.get("/savings", (req, res) => {
+  const sc = scopeSql(deptScope(req.user));
+  const days = Math.min(Math.max(parseInt(req.query.days) || 30, 1), 365);
+  const since = new Date(Date.now() - days * 86400_000).toISOString();
+  const part = (k) => `ROUND(COALESCE(SUM(json_extract(savings, '$.${k}')), 0), 6)`;
+  const totals = db.prepare(
+    `SELECT COUNT(*) AS requests, COALESCE(SUM(cost_usd),0) AS costUsd, COALESCE(SUM(saved_usd),0) AS savedUsd,
+            COALESCE(SUM(input_tokens),0) AS inputTokens, COALESCE(SUM(cache_read_tokens),0) AS cacheReadTokens, COALESCE(SUM(cache_write_tokens),0) AS cacheWriteTokens,
+            COALESCE(SUM(cache_hit),0) AS responseCacheHits, COALESCE(SUM(routed_from IS NOT NULL),0) AS fallbackRequests,
+            COALESCE(SUM(steps),0) AS modelCalls, COALESCE(MAX(steps),0) AS longestRunSteps,
+            ${part("promptCache")} AS promptCacheUsd, ${part("fallback")} AS fallbackUsd, ${part("contextTrim")} AS contextTrimUsd, ${part("responseCache")} AS responseCacheUsd
+     FROM requests WHERE ts >= ? AND status = 'ok'${sc.sql}`,
+  ).get(since, ...sc.args);
+  const grp = (col) => db.prepare(
+    `SELECT COALESCE(${col}, '(none)') AS name, COUNT(*) AS requests, ROUND(SUM(cost_usd),6) AS costUsd, ROUND(SUM(saved_usd),6) AS savedUsd
+     FROM requests WHERE ts >= ? AND status = 'ok'${sc.sql} GROUP BY ${col} HAVING SUM(saved_usd) <> 0 ORDER BY savedUsd DESC LIMIT 10`,
+  ).all(since, ...sc.args);
+  res.json({
+    days, totals: { ...totals, cacheHitRate: totals.inputTokens ? totals.cacheReadTokens / totals.inputTokens : 0, withoutOptimisationsUsd: totals.costUsd + totals.savedUsd },
+    byDay: db.prepare(`SELECT substr(ts,1,10) AS day, ROUND(SUM(cost_usd),6) AS costUsd, ROUND(SUM(saved_usd),6) AS savedUsd FROM requests WHERE ts >= ? AND status = 'ok'${sc.sql} GROUP BY day ORDER BY day`).all(since, ...sc.args),
+    byAgent: grp("agent_name"), byDepartment: grp("department_name"), byModel: grp("model"),
+    settings: optimizerSettings(),
+    note: "Savings are computed per request from the provider's reported token counts and your configured prices. Context trimming is an estimate (tokens removed, priced at the uncached input rate).",
+  });
 });
 
 /** Re-encrypts stored credentials under the current master key after a key rotation. */
@@ -763,7 +835,7 @@ observe.get("/stats", (req, res) => {
   const totals = db.prepare(
     `SELECT COUNT(*) AS requests, COALESCE(SUM(status='ok'),0) AS ok, COALESCE(SUM(status='error'),0) AS errors, COALESCE(SUM(status='denied'),0) AS denied,
             COALESCE(SUM(input_tokens),0) AS inputTokens, COALESCE(SUM(output_tokens),0) AS outputTokens,
-            COALESCE(ROUND(SUM(cost_usd),6),0) AS costUsd, COALESCE(ROUND(AVG(CASE WHEN status='ok' THEN latency_ms END)),0) AS avgLatencyMs
+            COALESCE(ROUND(SUM(cost_usd),6),0) AS costUsd, COALESCE(ROUND(SUM(saved_usd),6),0) AS savedUsd, COALESCE(ROUND(AVG(CASE WHEN status='ok' THEN latency_ms END)),0) AS avgLatencyMs
      FROM requests WHERE ts >= ?${sc.sql}`,
   ).get(since, ...sc.args);
   const lat = db.prepare(`SELECT latency_ms AS l FROM requests WHERE ts >= ? AND status = 'ok'${sc.sql} ORDER BY latency_ms`).all(since, ...sc.args).map((r) => r.l);

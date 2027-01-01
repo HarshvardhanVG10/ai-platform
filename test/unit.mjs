@@ -350,6 +350,180 @@ try {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  // ======================================================================================== token savings and capacity
+  console.log("token savings and capacity");
+  const opt = await import("../src/optimizer.js");
+  const cap = await import("../src/capacity.js");
+  const on = { promptCaching: true, contextTrim: true, contextSoftTokens: 5000, keepRecentToolTurns: 2, responseCache: true };
+  const bigText = "lorem ipsum dolor sit amet ".repeat(400); // ~10,800 chars, well over the minimum cacheable size
+  const opus = { input_price_per_mtok: 4, output_price_per_mtok: 20 };
+
+  await check("prompt caching: breakpoints go on the tools, the system prompt and the conversation; short requests and disabled settings are left alone", () => {
+    const params = { model: "m", max_tokens: 100, system: bigText, tools: [{ name: "a", description: "x", input_schema: {} }, { name: "b", description: "y", input_schema: {} }], messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "yo" }, { role: "user", content: "again" }] };
+    const snapshot = JSON.stringify(params);
+    const out = opt.addCacheBreakpoints(params, on);
+    assert.equal(JSON.stringify(params), snapshot, "the caller's object must not be modified");
+    assert.equal(opt.countCacheControl(out), 3);
+    assert.ok(!out.tools[0].cache_control && out.tools[1].cache_control);
+    assert.ok(Array.isArray(out.system) && out.system.at(-1).cache_control);
+    assert.ok(out.messages.at(-1).content.at(-1).cache_control);
+    assert.equal(opt.countCacheControl(opt.addCacheBreakpoints(params, { ...on, promptCaching: false })), 0);
+    assert.equal(opt.countCacheControl(opt.addCacheBreakpoints({ model: "m", max_tokens: 5, system: "be brief", messages: [{ role: "user", content: "hi" }] }, on)), 0);
+    assert.equal(opt.countCacheControl(opt.stripCacheControl(out)), 0);
+  });
+  await check("prompt caching never exceeds four breakpoints, counting ones the client already set", () => {
+    const cc = { cache_control: { type: "ephemeral" } };
+    const params = { model: "m", max_tokens: 5, system: [{ type: "text", text: bigText, ...cc }], messages: [{ role: "user", content: [{ type: "text", text: "a", ...cc }] }, { role: "assistant", content: [{ type: "text", text: "b", ...cc }] }, { role: "user", content: [{ type: "text", text: "c", ...cc }] }] };
+    assert.equal(opt.countCacheControl(params), 4);
+    assert.equal(opt.countCacheControl(opt.addCacheBreakpoints(params, on)), 4);
+    const three = { ...params, messages: params.messages.slice(0, 2).concat([{ role: "user", content: [{ type: "text", text: "c" }] }]) };
+    assert.equal(opt.countCacheControl(opt.addCacheBreakpoints(three, on)), 4);
+  });
+  await check("cost accounting prices cache writes at 1.25x and cache reads at 0.1x, and reports what caching saved", () => {
+    const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} vs ${b}`);
+    close(opt.usageCost(opus, { input_tokens: 100, cache_creation_input_tokens: 900, output_tokens: 500 }), (100 * 4 + 900 * 5 + 500 * 20) / 1e6);
+    close(opt.usageCost(opus, { input_tokens: 100, cache_read_input_tokens: 900, output_tokens: 500 }), (100 * 4 + 900 * 0.4 + 500 * 20) / 1e6);
+    close(opt.cacheSaving(opus, { cache_read_input_tokens: 900 }), 900 * 4 * 0.9 / 1e6);
+    assert.ok(opt.cacheSaving(opus, { cache_creation_input_tokens: 900 }) < 0, "the call that writes the cache costs extra; that is reported honestly");
+    const m = new opt.Meter(opus);
+    m.add({ input_tokens: 100, cache_creation_input_tokens: 900, output_tokens: 500 }); m.add({ input_tokens: 100, cache_read_input_tokens: 900, output_tokens: 500 });
+    assert.equal(m.input, 2000); assert.equal(m.cacheRead, 900); assert.equal(m.calls, 2);
+    assert.ok(m.saved > 0 && m.savings().promptCache > 0);
+    const fb = new opt.Meter({ input_price_per_mtok: 1, output_price_per_mtok: 5 }, opus);
+    fb.add({ input_tokens: 1000, output_tokens: 500 });
+    close(fb.savings().fallback, (1000 * 4 + 500 * 20 - 1000 * 1 - 500 * 5) / 1e6);
+  });
+  await check("a provider that rejects cache_control is recognised (and only that error)", () => {
+    assert.ok(opt.isCacheRejection(Object.assign(new Error("cache_control is not supported"), { status: 400 })));
+    assert.ok(!opt.isCacheRejection(Object.assign(new Error("cache_control is not supported"), { status: 500 })));
+    assert.ok(!opt.isCacheRejection(Object.assign(new Error("max_tokens too large"), { status: 400 })));
+  });
+  await check("long tool output is cut to head and tail, without splitting an emoji", () => {
+    assert.deepEqual(opt.capText("short", 100), { text: "short", cut: 0 });
+    const text = "A".repeat(500) + "😀".repeat(400) + "Z".repeat(500);
+    for (const max of [1000, 1001, 1003, 1500]) {
+      const r = opt.capText(text, max);
+      assert.ok(r.cut > 0 && r.text.length < text.length);
+      assert.ok(r.text.startsWith("AAAA") && r.text.endsWith("ZZZZ"));
+      assert.ok(r.text.includes(`${r.cut} characters omitted`));
+      assert.ok(!/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(r.text), `lone surrogate at max=${max}`);
+    }
+  });
+  await check("context trimming drops only old tool results, keeps the recent ones, keeps tool_use/tool_result pairs valid, and is idempotent", () => {
+    const turn = (i) => [{ role: "assistant", content: [{ type: "tool_use", id: `t${i}`, name: "x", input: {} }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: `t${i}`, content: `result ${i} ` + "data ".repeat(1500) }] }];
+    const msgs = [{ role: "user", content: "go" }, ...[1, 2, 3, 4, 5].flatMap(turn)];
+    const small = [{ role: "user", content: "go" }, ...turn(1)];
+    assert.equal(opt.trimContext(small, on).removedTokens, 0, "below the threshold nothing changes");
+    const r = opt.trimContext(msgs, on);
+    assert.ok(r.removedTokens > 1000);
+    const results = msgs.flatMap((m) => (Array.isArray(m.content) ? m.content.filter((b) => b.type === "tool_result") : []));
+    assert.deepEqual(results.map((b) => b.tool_use_id), ["t1", "t2", "t3", "t4", "t5"]);
+    assert.ok(results.slice(0, 3).every((b) => b.content.startsWith(opt.CLEARED)));
+    assert.ok(results.slice(3).every((b) => b.content.startsWith("result ")), "the last two tool turns stay intact");
+    assert.equal(opt.trimContext(msgs, on).removedTokens, 0);
+    assert.equal(opt.trimContext([...msgs], { ...on, contextTrim: false }).removedTokens, 0);
+  });
+  await check("output is never requested beyond what the remaining budget can pay for", () => {
+    assert.equal(opt.affordableOutput(opus, 1000, null), Infinity);
+    assert.equal(opt.affordableOutput({ input_price_per_mtok: 0, output_price_per_mtok: 0 }, 1000, 0.001), Infinity);
+    assert.equal(opt.affordableOutput(opus, 0, 0.02), 1000);              // $0.02 at $20 per million output tokens
+    assert.equal(opt.affordableOutput(opus, 1000, 0.0041), 256); // only 5 tokens affordable, but a small floor stops a nearly empty budget producing uselessly tiny answers
+  });
+  await check("response cache: sealed at rest, expiring, keyed by department, policy and the request, and only for requests whose answer depends on the text alone", () => {
+    const params = { model: "m", max_tokens: 100, system: "s", messages: [{ role: "user", content: "what is 2+2?" }] };
+    const pol = { secret: "block", pii: "flag" };
+    const k1 = opt.responseCacheKey({ departmentId: 1, policy: pol, params });
+    assert.equal(k1, opt.responseCacheKey({ departmentId: 1, policy: pol, params: opt.addCacheBreakpoints({ ...params, system: bigText }, on) && params }));
+    assert.notEqual(k1, opt.responseCacheKey({ departmentId: 2, policy: pol, params }), "departments never share entries");
+    assert.notEqual(k1, opt.responseCacheKey({ departmentId: 1, policy: { ...pol, pii: "block" }, params }), "a policy change invalidates");
+    assert.notEqual(k1, opt.responseCacheKey({ departmentId: 1, policy: pol, params: { ...params, model: "n" } }));
+    assert.notEqual(k1, opt.responseCacheKey({ departmentId: 1, policy: pol, params: { ...params, messages: [{ role: "user", content: "what is 2+3?" }] } }));
+    opt.responseCachePut(k1, { departmentId: 1, model: "m", text: "The answer is four. ZEBRA-MARKER", inTok: 10, outTok: 5, ttlMinutes: 60 });
+    const stored = db.prepare("SELECT blob FROM response_cache WHERE key = ?").get(k1).blob;
+    assert.ok(!stored.includes("ZEBRA") && !stored.includes("four"), "the answer is encrypted at rest");
+    assert.deepEqual(opt.responseCacheGet(k1), { text: "The answer is four. ZEBRA-MARKER", inputTokens: 10, outputTokens: 5 });
+    const parts = stored.split(":"); parts[4] = (parts[4][0] === "A" ? "B" : "A") + parts[4].slice(1); // the first character always carries real bits
+    db.prepare("UPDATE response_cache SET blob = ? WHERE key = ?").run(parts.join(":"), k1);
+    assert.equal(opt.responseCacheGet(k1), null, "a tampered entry is refused and dropped");
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM response_cache").get().n, 0);
+    opt.responseCachePut(k1, { departmentId: 1, model: "m", text: "x", inTok: 1, outTok: 1, ttlMinutes: 60 });
+    db.prepare("UPDATE response_cache SET expires_at = '2000-01-01T00:00:00.000Z'").run();
+    assert.equal(opt.responseCacheGet(k1), null, "an expired entry is not served");
+    assert.equal(opt.responseCachePurge(), 1);
+    assert.ok(opt.cacheEligible(params, on));
+    assert.ok(!opt.cacheEligible(params, { ...on, responseCache: false }));
+    assert.ok(!opt.cacheEligible({ ...params, tools: [{ name: "t" }] }, on));
+    assert.ok(!opt.cacheEligible({ ...params, temperature: 0.7 }, on));
+    assert.ok(opt.cacheEligible({ ...params, temperature: 0 }, on));
+    assert.ok(!opt.cacheEligible({ ...params, messages: [{ role: "user", content: [{ type: "image", source: {} }] }] }, on));
+  });
+  await check("optimizer settings from an admin are validated strictly", () => {
+    assert.deepEqual(opt.parseOptimizerSettings({ promptCaching: false, budgetFallbackPct: 70 }), { promptCaching: false, budgetFallbackPct: 70 });
+    for (const bad of [{ nope: 1 }, { promptCaching: "yes" }, { budgetFallbackPct: 100 }, { budgetFallbackPct: 7.5 }, { toolResultMaxChars: 10 }, { responseCacheTtlMinutes: 0 }, null, []]) {
+      assert.throws(() => opt.parseOptimizerSettings(bad), undefined, JSON.stringify(bad));
+    }
+  });
+  await check("agent limits: builders up to the default, admins up to the ceiling, nobody beyond; an admin-raised value survives a builder's edit", () => {
+    const L = cfg.config.agents, builder = { role: "builder" }, admin = { role: "dept_admin" };
+    assert.deepEqual(cap.parseLimits({}, builder), { max_steps: null, max_run_usd: null, max_seconds: null, max_output_tokens: null });
+    assert.equal(cap.parseLimits({ maxSteps: L.defaultSteps }, builder).max_steps, L.defaultSteps);
+    assert.throws(() => cap.parseLimits({ maxSteps: L.defaultSteps + 1 }, builder), /department or platform admin/);
+    assert.equal(cap.parseLimits({ maxSteps: L.maxSteps }, admin).max_steps, L.maxSteps);
+    assert.throws(() => cap.parseLimits({ maxSteps: L.maxSteps + 1 }, admin), /cannot be more than/);
+    assert.throws(() => cap.parseLimits({ maxRunUsd: L.maxRunUsd + 1 }, { role: "admin" }), /cannot be more than/);
+    assert.equal(cap.parseLimits({ maxSteps: 80 }, builder, { max_steps: 80 }).max_steps, 80, "unchanged");
+    assert.throws(() => cap.parseLimits({ maxSteps: 90 }, builder, { max_steps: 80 }), /department or platform admin/);
+    for (const bad of [{ maxSteps: 0 }, { maxSteps: -3 }, { maxSteps: 2.5 }, { maxSteps: "many" }, { maxRunUsd: NaN }]) assert.throws(() => cap.parseLimits(bad, admin), undefined, JSON.stringify(bad));
+    assert.equal(cap.parseLimits({ maxRunUsd: 0.5 }, builder).max_run_usd, 0.5);
+    assert.equal(cap.effectiveLimits(null).maxSteps, L.defaultSteps);
+    assert.equal(cap.effectiveLimits({ max_steps: 100000 }).maxSteps, L.maxSteps, "a stored value above the ceiling is still clamped at run time");
+    assert.equal(cap.effectiveLimits({ max_steps: 3, max_run_usd: 0.25 }).maxRunUsd, 0.25);
+  });
+  await check("loop guard lets two identical calls run, declines the third, ends the run on the fourth; different arguments are separate", () => {
+    const g = new cap.LoopGuard();
+    assert.deepEqual([1, 2, 3, 4].map(() => g.check("t", { a: 1, b: { c: 2 } })), ["run", "run", "nudge", "halt"]);
+    assert.equal(g.check("t", { b: { c: 2 }, a: 1, extra: 0 }), "run");
+    assert.equal(g.check("t", { b: { c: 2 }, a: 1 }), "halt", "key order does not matter");
+    assert.equal(g.check("other", { a: 1, b: { c: 2 } }), "run");
+  });
+  await check("parallel tool calls: at most N in flight, results keep their order", async () => {
+    let live = 0, peak = 0;
+    const out = await cap.mapLimit([5, 1, 4, 2, 3, 6], 2, async (n) => { live++; peak = Math.max(peak, live); await new Promise((r) => setTimeout(r, n * 5)); live--; return n * 10; });
+    assert.deepEqual(out, [50, 10, 40, 20, 30, 60]); assert.equal(peak, 2);
+    assert.deepEqual(await cap.mapLimit([], 4, async () => 1), []);
+  });
+  await check("configuration: a default above its ceiling, or a nonsense percentage, stops the server with a clear message", () => {
+    const bad = (env) => { try { child(env, `import "./src/config.js"`); return null; } catch (e) { return String(e.stderr ?? e.message); } };
+    assert.match(bad({ AGENT_DEFAULT_STEPS: "500" }), /cannot exceed its ceiling/);
+    assert.match(bad({ AGENT_DEFAULT_RUN_USD: "abc" }), /non-negative number/);
+    assert.match(bad({ OPT_BUDGET_FALLBACK_PCT: "150" }), /between 0 and 99/);
+    assert.match(bad({ OPT_PROMPT_CACHING: "maybe" }), /must be one of/);
+    assert.equal(bad({ AGENT_DEFAULT_STEPS: "10", AGENT_MAX_STEPS: "10" }), null);
+  });
+  await check("records logged before a later upgrade added columns still verify; editing anything that was logged is still caught", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aip-compat-"));
+    const out = JSON.parse(child({ DB_FILE: path.join(dir, "c.db") }, `
+      import { db } from "./src/db.js"; import * as audit from "./src/audit.js"; import { hmac } from "./src/vault.js";
+      const user = { id: 1, username: "pa", team_id: null, team_name: null, department_id: 1, department_name: "Default" };
+      const baseline = audit.verifyChain().ok;
+      const id = audit.recordRequest(user, { status: "ok", model: "m", inTok: 10, outTok: 5, cost: 0.5, latency: 3, source: "chat" });
+      const e = db.prepare("SELECT * FROM audit_chain WHERE kind = 'request' ORDER BY seq DESC LIMIT 1").get();
+      const payload = JSON.parse(e.payload);
+      for (const k of ["cache_read_tokens", "cache_write_tokens", "saved_usd", "savings", "routed_from", "steps", "cache_hit"]) delete payload.request[k]; // how it looked before the upgrade
+      const legacy = audit.canonical(payload);
+      db.exec("DROP TRIGGER audit_chain_no_update");
+      db.prepare("UPDATE audit_chain SET payload = ?, hash = ? WHERE seq = ?").run(legacy, hmac(e.kid, e.prev_hash + "|" + e.seq + "|" + e.ts + "|" + e.kind + "|" + legacy), e.seq);
+      const legacyOk = audit.verifyChain().ok;
+      db.exec("DROP TRIGGER requests_no_update");
+      db.prepare("UPDATE requests SET cost_usd = 99 WHERE id = ?").run(id);
+      const tampered = audit.verifyChain();
+      console.log(JSON.stringify({ baseline, legacyOk, tamperedOk: tampered.ok, reason: tampered.reason }));`));
+    fs.rmSync(dir, { recursive: true, force: true });
+    assert.equal(out.baseline, true);
+    assert.equal(out.legacyOk, true, "an older record is compared only on the fields it was logged with");
+    assert.equal(out.tamperedOk, false); assert.match(out.reason, /modified after it was logged/);
+  });
+
   console.log(`\nAll ${passed} unit checks passed.`);
   process.exit(0);
 } catch (e) {

@@ -8,10 +8,11 @@
     "start": "node --no-warnings --env-file-if-exists=.env server.js",
     "dev": "node --no-warnings --watch --env-file-if-exists=.env server.js",
     "demo-mcp": "node demo-mcp-server.js",
-    "test": "node --no-warnings test/unit.mjs && node --no-warnings test/e2e.mjs && node --no-warnings test/enterprise.mjs && node --no-warnings test/production.mjs && node --no-warnings test/ui-smoke.mjs",
+    "test": "node --no-warnings test/unit.mjs && node --no-warnings test/e2e.mjs && node --no-warnings test/enterprise.mjs && node --no-warnings test/optimizer.mjs && node --no-warnings test/production.mjs && node --no-warnings test/ui-smoke.mjs",
     "test:unit": "node --no-warnings test/unit.mjs",
     "test:e2e": "node --no-warnings test/e2e.mjs",
     "test:enterprise": "node --no-warnings test/enterprise.mjs",
+    "test:optimizer": "node --no-warnings test/optimizer.mjs",
     "test:production": "node --no-warnings test/production.mjs",
     "test:ui": "node --no-warnings test/ui-smoke.mjs"
   },

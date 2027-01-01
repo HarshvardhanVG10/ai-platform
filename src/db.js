@@ -224,6 +224,44 @@ const MIGRATIONS = [
       db.exec(`CREATE TRIGGER ${tbl}_no_delete BEFORE DELETE ON ${tbl} BEGIN SELECT RAISE(ABORT, 'audit records are append-only'); END;`);
     }
   },
+
+  // 2: token savings and agent capacity.
+  //    requests: cache token counts, what was saved and how, which model the request was rerouted from, model round trips.
+  //    models: a cheaper fallback. agents / systems: run limits. response_cache: sealed, expiring, purgeable (not audit data).
+  //    Old audit records stay verifiable: verifyChain() compares a record only on the fields it was logged with.
+  () => {
+    db.exec(`
+      ALTER TABLE requests ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE requests ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE requests ADD COLUMN saved_usd REAL NOT NULL DEFAULT 0;
+      ALTER TABLE requests ADD COLUMN savings TEXT;
+      ALTER TABLE requests ADD COLUMN routed_from TEXT;
+      ALTER TABLE requests ADD COLUMN steps INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE requests ADD COLUMN cache_hit INTEGER NOT NULL DEFAULT 0;
+
+      ALTER TABLE models ADD COLUMN fallback_model_id INTEGER REFERENCES models(id);
+
+      ALTER TABLE agents ADD COLUMN max_steps INTEGER;
+      ALTER TABLE agents ADD COLUMN max_run_usd REAL;
+      ALTER TABLE agents ADD COLUMN max_seconds INTEGER;
+      ALTER TABLE agents ADD COLUMN max_output_tokens INTEGER;
+      ALTER TABLE agent_versions ADD COLUMN limits_json TEXT;
+
+      ALTER TABLE systems ADD COLUMN rate_limit_per_min INTEGER;
+      ALTER TABLE systems ADD COLUMN max_concurrent INTEGER;
+      ALTER TABLE systems ADD COLUMN max_run_usd REAL;
+      ALTER TABLE systems ADD COLUMN context_trim INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE systems ADD COLUMN model_fallback INTEGER NOT NULL DEFAULT 0;
+
+      CREATE TABLE response_cache (
+        key TEXT PRIMARY KEY, department_id INTEGER, model TEXT NOT NULL,
+        blob TEXT NOT NULL,                                   -- sealed (AES-256-GCM): model output is never stored in the clear
+        input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, expires_at TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0, last_hit_at TEXT
+      );
+      CREATE INDEX idx_response_cache_exp ON response_cache(expires_at);
+    `);
+  },
 ];
 
 function migrate() {

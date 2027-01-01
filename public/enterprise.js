@@ -78,13 +78,14 @@ views.systems = async (root) => {
   async function loadRuns(x) {
     const rows = await act(() => api("GET", `/api/systems/${x.id}/runs?days=${runDays}`));
     if (!rows) return;
+    const saved = rows.some((r) => r.savedUsd); // only add the column once something was saved
     runsBox.replaceChildren(
       h("div", { class: "row" }, h("h3", { style: "margin:14px 0 6px" }, "Runs"), h("span", { class: "grow" }),
         select([[1, "Last day"], [7, "Last 7 days"], [30, "Last 30 days"], [90, "Last 90 days"]], runDays, (e) => { runDays = Number(e.target.value); sessionStorage.setItem("runDays", runDays); loadRuns(x); })),
       h("div", { class: "muted", style: "margin-bottom:8px" }, "A run groups the model calls of one agent execution (send the x-platform-run-id header). Open a run to see each step, its cost and any security findings."),
-      table(["Run", "Calls", "Errors", "Denied", "Tool calls", "Tokens in / out", "Cost", "Started", "Last call"], rows.map((r) => [
+      table(["Run", "Calls", "Errors", "Denied", "Tool calls", "Tokens in / out", "Cost", ...(saved ? ["Saved"] : []), "Started", "Last call"], rows.map((r) => [
         h("button", { class: "small", title: "Open this run", onclick: () => loadRun(x, r.runId) }, r.runId), num(r.calls), num(r.errors), num(r.denied), num(r.toolCalls),
-        `${num(r.inputTokens)} / ${num(r.outputTokens)}`, usd(r.costUsd), when(r.startedAt), when(r.lastAt)])));
+        `${num(r.inputTokens)} / ${num(r.outputTokens)}`, usd(r.costUsd), ...(saved ? [r.savedUsd ? h("span", { title: `${num(r.cacheReadTokens)} tokens read from the provider cache` }, signedUsd(r.savedUsd)) : "—"] : []), when(r.startedAt), when(r.lastAt)])));
   }
   async function loadRun(x, runId) {
     const r = await act(() => api("GET", `/api/systems/${x.id}/runs/${encodeURIComponent(runId)}`));
@@ -142,6 +143,20 @@ views.systems = async (root) => {
     const pre = h("pre", { class: "prompt" }, snippet);
     const expired = (k) => Date.parse(k.expiresAt) < Date.now();
 
+    // capacity: limits are for department and platform admins; the two cost-saving opt-ins belong to the owner
+    const cp = x.capacity, cl = cp.ceilings, eff = cp.effective, capErr = h("div", { class: "bad" });
+    const rate = numInput(cp.ratePerMin, `default (${eff.ratePerMin})`, { step: 1, min: 1, max: cl.ratePerMin, disabled: !canManage });
+    const conc = numInput(cp.maxConcurrent, `default (${eff.maxConcurrent})`, { step: 1, min: 1, max: cl.maxConcurrent, disabled: !canManage });
+    const runUsd = numInput(cp.maxRunUsd, `default (${usd(eff.maxRunUsd)})`, { step: "any", min: 0.01, max: cl.maxRunUsd, disabled: !canManage });
+    const trim = h("input", { type: "checkbox", checked: cp.contextTrim, disabled: !canChange });
+    const fallback = h("input", { type: "checkbox", checked: cp.modelFallback, disabled: !canChange });
+    const who = canManage ? "Empty = platform default." : "Set by a department or platform admin.";
+    const saveCapacity = async () => {
+      const c = { contextTrim: trim.checked, modelFallback: fallback.checked };
+      if (canManage) Object.assign(c, { ratePerMin: toNum(rate), maxConcurrent: toNum(conc), maxRunUsd: toNum(runUsd) }); // a builder must not send the limit keys at all: the server refuses them
+      if (await actIn(capErr, () => api("PATCH", `/api/systems/${x.id}`, { capacity: c }), "Capacity saved")) showDetail(x.id);
+    };
+
     fill(body, 
       h("div", { class: "card" },
         h("div", { class: "row" }, h("h3", { style: "margin:0" }, x.name), badge(x.status), h("span", { class: "badge" }, x.framework), classBadge(x.classification),
@@ -155,6 +170,17 @@ views.systems = async (root) => {
             } }, "Save")]
           : h("span", { class: "muted" }, `budget ${x.monthlyBudgetUsd != null ? usd(x.monthlyBudgetUsd) : "unlimited"}`)), err,
         x.status !== "approved" && h("div", { class: "muted" }, x.status === "pending" ? "Waiting for approval. Keys can be issued once it is approved." : `This system is ${x.status}: its keys do not work.`)),
+
+      h("div", { class: "card" }, h("h3", { style: "margin-top:0" }, "Capacity"),
+        h("div", { class: "muted", style: "margin-bottom:8px" }, "How hard this system may use the platform, and which cost-saving features it opts in to. Limits stay inside the platform ceilings; budgets, data-loss rules and audit apply to every call."),
+        h("div", { class: "fields" },
+          field("Requests per minute", rate, `In effect now: ${num(eff.ratePerMin)} per minute. Ceiling ${num(cl.ratePerMin)}. ${who}`),
+          field("Parallel calls", conc, `At most this many calls in flight at once. In effect now: ${num(eff.maxConcurrent)}. Ceiling ${num(cl.maxConcurrent)}. ${who}`),
+          field("Max dollars per run", runUsd, `A run stops when it has cost this much. In effect now: ${usd(eff.maxRunUsd)}. Ceiling ${usd(cl.maxRunUsd)}. ${who}`)),
+        h("div", { class: "fields" },
+          checkField(trim, "Trim old tool results in long runs", "Old tool results are dropped once a run's conversation is large, so later steps cost less. Takes effect while the platform-wide trimming switch (Savings page) is on."),
+          checkField(fallback, "Use the cheaper fallback model near a budget limit", "Near a budget limit, calls use the model's cheaper fallback (set under Models & pricing, if this team may use it) instead of being stopped.")),
+        canChange && h("div", { class: "row" }, h("button", { class: "primary small", onclick: saveCapacity }, "Save capacity")), capErr),
 
       h("div", { class: "card" }, h("h3", { style: "margin-top:0" }, "API keys"),
         h("div", { class: "muted", style: "margin-bottom:8px" }, "A key lets the system call the governed gateway as its own service account. Only a hash is stored, so a key can never be shown again. Keys expire; revoke one the moment it may have leaked."),
