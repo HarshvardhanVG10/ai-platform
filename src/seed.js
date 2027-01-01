@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
-import { db, now, logEvent } from "./db.js";
-import { hashPassword } from "./auth.js";
+import { db, now, defaultDepartmentId } from "./db.js";
+import { logEvent } from "./audit.js";
+import { hashPassword, passwordProblem } from "./auth.js";
 import { providerName } from "./llm.js";
+import { config } from "./config.js";
 
 // Starting prices in USD per million tokens. They are only a convenience: edit them in the
 // admin console so they match what your Azure / Anthropic invoice actually charges.
@@ -26,19 +28,28 @@ export function seed() {
 
   if (db.prepare("SELECT COUNT(*) AS n FROM users").get().n > 0) return;
 
-  // First run: a Default team that may use every model, plus the first admin account.
-  const team = Number(db.prepare("INSERT INTO teams (name) VALUES ('Default')").run().lastInsertRowid);
-  for (const m of db.prepare("SELECT id FROM models").all()) db.prepare("INSERT INTO team_models VALUES (?,?)").run(team, m.id);
-
   const username = process.env.ADMIN_USERNAME || "admin";
   const generated = !process.env.ADMIN_PASSWORD;
+  if (config.isProd && generated) {
+    throw new Error("First start in production: set ADMIN_PASSWORD (it is used once to create the first admin, who must change it at first sign-in). Generated passwords are not printed in production because logs are widely readable.");
+  }
   const password = process.env.ADMIN_PASSWORD || crypto.randomBytes(12).toString("base64url");
-  db.prepare("INSERT INTO users (username, password_hash, role, team_id, created_at) VALUES (?,?,?,?,?)")
-    .run(username, hashPassword(password), "admin", team, now());
+  const problem = !generated && passwordProblem(password, username);
+  if (problem) throw new Error(`ADMIN_PASSWORD rejected: ${problem}`);
+
+  // First run: a Default department and team that may use every model, plus the first admin account.
+  const dept = defaultDepartmentId();
+  const team = Number(db.prepare("INSERT INTO teams (name, department_id) VALUES ('Default', ?)").run(dept).lastInsertRowid);
+  for (const m of db.prepare("SELECT id FROM models").all()) {
+    db.prepare("INSERT OR IGNORE INTO team_models VALUES (?,?)").run(team, m.id);
+    db.prepare("INSERT OR IGNORE INTO dept_models VALUES (?,?)").run(dept, m.id);
+  }
+  db.prepare("INSERT INTO users (username, password_hash, role, team_id, department_id, must_change_password, created_at) VALUES (?,?,?,?,?,?,?)")
+    .run(username, hashPassword(password), "admin", team, dept, config.isProd || generated ? 1 : 0, now());
   logEvent("system", "bootstrap", username);
 
   console.log("\n  First run: created admin account");
   console.log(`    username: ${username}`);
-  console.log(generated ? `    password: ${password}   <- shown once, change it in Users` : "    password: (from ADMIN_PASSWORD)");
+  console.log(generated ? `    password: ${password}   <- shown once; you will be asked to change it at first sign-in` : "    password: (from ADMIN_PASSWORD)");
   console.log("");
 }

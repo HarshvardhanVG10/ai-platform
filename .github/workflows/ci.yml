@@ -1,0 +1,27 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test            # unit, end-to-end, enterprise controls, production/TLS (openssl is present on the runner)
+      - run: npm audit --omit=dev --audit-level=high
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t ai-platform:ci .
+      - name: Image refuses to start without production settings
+        run: |
+          if docker run --rm ai-platform:ci; then echo "image started without TLS/master key"; exit 1; fi

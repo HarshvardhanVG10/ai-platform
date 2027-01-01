@@ -1,61 +1,18 @@
 // End-to-end test: boots the platform (mock model, in-memory DB) and a demo MCP server, then exercises
 // auth, policy, budgets, approvals, tool calls and audit. Run: npm test
-import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
+import { boot, Session, cleanup, reporter } from "./harness.mjs";
 
 const PORT = 3951, MCP_PORT = 3952, BASE = `http://127.0.0.1:${PORT}`;
-const ADMIN_PW = "AdminPass1234";
-const children = [];
-
-function boot(cmd, args, env, readyText) {
-  return new Promise((resolve, reject) => {
-    const p = spawn(process.execPath, [...args], { env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
-    children.push(p);
-    let out = "";
-    const onData = (d) => { out += d; if (out.includes(readyText)) resolve(); };
-    p.stdout.on("data", onData);
-    p.stderr.on("data", (d) => { out += d; });
-    p.on("exit", (c) => reject(new Error(`${cmd} exited ${c}\n${out}`)));
-    setTimeout(() => reject(new Error(`${cmd} did not start\n${out}`)), 15000).unref();
-  });
-}
-
-class Session {
-  cookie = "";
-  async req(method, url, body) {
-    const res = await fetch(BASE + url, {
-      method, headers: { "Content-Type": "application/json", ...(this.cookie ? { Cookie: this.cookie } : {}) },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const set = res.headers.get("set-cookie");
-    if (set) this.cookie = set.split(";")[0];
-    const text = await res.text();
-    let json; try { json = JSON.parse(text); } catch { json = null; }
-    return { status: res.status, json, text };
-  }
-  get = (u) => this.req("GET", u);
-  post = (u, b = {}) => this.req("POST", u, b);
-  patch = (u, b) => this.req("PATCH", u, b);
-  async login(username, password) { return this.post("/api/auth/login", { username, password }); }
-  /** Parses the SSE stream from /api/chat into {events, status}. */
-  async chat(body) {
-    const r = await this.post("/api/chat", body);
-    if (r.status !== 200) return { status: r.status, error: r.json?.error, events: [] };
-    const events = r.text.split("\n\n").filter(Boolean).map((blk) => ({
-      event: /event: (\w+)/.exec(blk)[1], data: JSON.parse(/data: (.*)/.exec(blk)[1]),
-    }));
-    return { status: 200, events, text: events.filter((e) => e.event === "delta").map((e) => e.data.text).join("") };
-  }
-}
-
-let passed = 0;
-const ok = (name) => { passed++; console.log(`  ✓ ${name}`); };
+const ADMIN_PW = "Granite-Harbor-4729";
+const rep = reporter();
+const ok = rep.ok;
 
 try {
   await boot("mcp", ["demo-mcp-server.js"], { DEMO_MCP_PORT: MCP_PORT }, "Demo MCP server");
   await boot("platform", ["server.js"], { PORT, MOCK_LLM: "1", DB_FILE: ":memory:", ADMIN_PASSWORD: ADMIN_PW, ANTHROPIC_FOUNDRY_API_KEY: "" }, "AI platform running");
 
-  const anon = new Session(), admin = new Session(), alice = new Session(), bob = new Session(), carol = new Session();
+  const anon = new Session(BASE), admin = new Session(BASE), alice = new Session(BASE), bob = new Session(BASE), carol = new Session(BASE);
 
   // ---- auth
   assert.equal((await anon.get("/api/me")).status, 401); ok("unauthenticated request rejected");
@@ -75,11 +32,11 @@ try {
   const opus = models.find((m) => m.deployment === "claude-opus-5-5");
   const eng = (await admin.post("/api/admin/teams", { name: "Eng", monthlyBudgetUsd: 0.02 })).json.id;
   const ops = (await admin.post("/api/admin/teams", { name: "Ops" })).json.id;
-  assert.equal((await admin.post("/api/admin/users", { username: "alice", password: "alicealice12", role: "user", teamId: eng })).status, 201);
-  assert.equal((await admin.post("/api/admin/users", { username: "bob", password: "bobbobbob123", role: "builder", teamId: ops })).status, 201);
-  assert.equal((await admin.post("/api/admin/users", { username: "carol", password: "carolcarol12", role: "user", teamId: ops })).status, 201);
+  assert.equal((await admin.post("/api/admin/users", { username: "alice", password: "Wx9!alpha-Tango", role: "user", teamId: eng })).status, 201);
+  assert.equal((await admin.post("/api/admin/users", { username: "bob", password: "Qz7!bravo-Echo", role: "builder", teamId: ops })).status, 201);
+  assert.equal((await admin.post("/api/admin/users", { username: "carol", password: "Lm4!charlie-Xray", role: "user", teamId: ops })).status, 201);
   assert.equal((await admin.post("/api/admin/users", { username: "weak", password: "short", role: "user" })).status, 400); ok("weak password rejected");
-  for (const [s, u, p] of [[alice, "alice", "alicealice12"], [bob, "bob", "bobbobbob123"], [carol, "carol", "carolcarol12"]]) {
+  for (const [s, u, p] of [[alice, "alice", "Wx9!alpha-Tango"], [bob, "bob", "Qz7!bravo-Echo"], [carol, "carol", "Lm4!charlie-Xray"]]) {
     assert.equal((await s.login(u, p)).status, 200);
   }
 
@@ -173,10 +130,10 @@ try {
   assert.equal((await alice.get("/api/me")).status, 401); ok("deactivating a user kills their session");
   assert.equal((await admin.patch(`/api/admin/users/${users.find((u) => u.username === "admin").id}`, { active: false })).status, 400); ok("admin cannot lock themselves out");
 
-  console.log(`\nAll ${passed} checks passed.`);
+  console.log(`\nAll ${rep.passed} checks passed.`);
 } catch (e) {
   console.error("\nFAILED:", e.message ?? e);
   process.exitCode = 1;
 } finally {
-  for (const c of children) c.kill();
+  await cleanup();
 }

@@ -17,6 +17,11 @@ function h(tag, props, ...kids) {
   return el;
 }
 
+/** Native append()/replaceChildren() turn false/null/arrays into text, so screens go through these: they flatten arrays and skip false/null. */
+const clean = (kids) => kids.flat(Infinity).filter((k) => k != null && k !== false);
+const put = (parent, ...kids) => parent.append(...clean(kids));
+const fill = (parent, ...kids) => parent.replaceChildren(...clean(kids));
+
 /** <select> whose value is applied after options exist. options: [[value,label],...] */
 function select(options, value, onchange) {
   const el = h("select", { onchange }, options.map(([v, l]) => h("option", { value: String(v) }, l)));
@@ -36,10 +41,15 @@ const ICONS = {
   models: "M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10",
   audit: "M9 11l3 3 8-8M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9",
   logout: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9",
+  departments: "M3 21h18M5 21V7l7-4 7 4v14M9 21v-6h6v6M9 10v.01M15 10v.01",
+  systems: "M9 3v2M15 3v2M9 19v2M15 19v2M3 9h2M3 15h2M19 9h2M19 15h2M7 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM10 10h4v4h-4z",
+  security: "M12 2 4 5v6c0 5 3.4 9.3 8 11 4.6-1.7 8-6 8-11V5zM9 12l2 2 4-4",
+  password: "M7 11V8a5 5 0 0 1 10 0v3M5 11h14v10H5zM12 15v2",
 };
 function icon(name) { const s = document.createElement("span"); s.innerHTML = `<svg viewBox="0 0 24 24"><path d="${ICONS[name] ?? ""}"/></svg>`; return s.firstChild; }
 const usd = (n) => (n == null ? "—" : n !== 0 && n < 0.01 ? "$" + n.toFixed(4) : "$" + n.toFixed(2));
 const num = (n) => (n ?? 0).toLocaleString();
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const when = (iso) => (iso ? new Date(iso).toLocaleString() : "");
 const badge = (s) => h("span", { class: "badge " + s }, s);
 
@@ -50,15 +60,18 @@ function toast(msg, isErr = false) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.hidden = true), isErr ? 6000 : 2500);
 }
 
-class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
+class ApiError extends Error { constructor(msg, status, code) { super(msg); this.status = status; this.code = code; } }
 async function api(method, url, body) {
   const res = await fetch(url, {
     method, headers: body !== undefined ? { "Content-Type": "application/json" } : {},
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && url !== "/api/auth/login") { showLogin(); throw new ApiError("Session expired", 401); }
-  if (!res.ok) throw new ApiError(data.error || res.statusText, res.status);
+  // A wrong current password also answers 401 on the password endpoint; only "not signed in" means the session is gone.
+  const wrongPw = url === "/api/auth/password" && data.error !== "Not signed in";
+  if (res.status === 401 && url !== "/api/auth/login" && !wrongPw) { showLogin(); throw new ApiError("Session expired", 401); }
+  if (res.status === 403 && data.code === "PASSWORD_CHANGE_REQUIRED") { showPasswordChange(); throw new ApiError(data.error, 403, data.code); }
+  if (!res.ok) throw new ApiError(data.error || res.statusText, res.status, data.code);
   return data;
 }
 /** Run an action; show success or error toast. */
@@ -89,38 +102,108 @@ function showLogin(message) {
       h("div", { class: "hint" }, "Every request is checked, budgeted and logged."))));
 }
 
+// ---------------------------------------------------------------- password
+/** Fields shared by the forced "set a new password" screen and the Change password view. */
+function passwordForm(onDone) {
+  const cur = h("input", { type: "password", placeholder: "Current password", autocomplete: "current-password" });
+  const next = h("input", { type: "password", placeholder: "New password (12+ characters)", autocomplete: "new-password" });
+  const again = h("input", { type: "password", placeholder: "Repeat new password", autocomplete: "new-password" });
+  const err = h("div", { class: "bad" });
+  const submit = async (e) => {
+    e.preventDefault(); err.textContent = "";
+    if (next.value !== again.value) { err.textContent = "The two new passwords do not match."; return; }
+    try {
+      await api("POST", "/api/auth/password", { currentPassword: cur.value, newPassword: next.value });
+      cur.value = next.value = again.value = "";
+      await onDone();
+    } catch (ex) { err.textContent = ex.message; cur.value = ""; }
+  };
+  return { cur, next, again, err, submit };
+}
+
+/** Full-screen gate: nothing else works until the password is changed. */
+function showPasswordChange() {
+  const f = passwordForm(() => boot());
+  $("#app").replaceChildren(h("div", { class: "stage" },
+    h("form", { class: "login tilt", onsubmit: f.submit },
+      cube(true), h("h2", { class: "gradtext" }, "Set a new password"),
+      h("div", { class: "muted" }, "You must choose a new password before you can continue."),
+      f.cur, f.next, f.again, f.err,
+      h("div", { class: "hint" }, "At least 12 characters, not containing your username, and not a common password."),
+      h("button", { class: "primary", type: "submit" }, "Change password"),
+      h("button", { type: "button", onclick: signOut }, "Sign out"))));
+}
+
+async function signOut() {
+  const { username, production } = me ?? {};
+  try { await api("POST", "/api/auth/logout", {}); } catch { /* the session may already be gone */ }
+  if (production && username) localStorage.removeItem(`aip:v2:${username}`); // a shared browser would otherwise keep the chat history
+  showLogin();
+}
+
 // ---------------------------------------------------------------- shell
-const views = {}; // name -> async (container) => void ; filled by admin.js and chat below
+const views = {}; // name -> async (container) => void ; filled by admin.js, enterprise.js and chat below
 let current = null;
 
+// Who may do what. Mirrors the server (src/authz.js); the server enforces it, this only decides what to show.
+const R = {
+  chat: ["user", "builder", "dept_admin", "admin"],
+  build: ["builder", "dept_admin", "admin"],
+  manage: ["dept_admin", "admin"],
+  observe: ["auditor", "dept_admin", "admin"],
+  platform: ["admin"],
+  auditors: ["admin", "auditor"],
+};
+const has = (roles) => !!me && roles.includes(me.role);
+const ROLE_LABEL = { admin: "platform admin", dept_admin: "department admin", auditor: "auditor", builder: "builder", user: "user" };
+
 const NAV = [
-  ["chat", "Chat", ["user", "builder", "admin"]],
-  ["--", "Build", ["builder", "admin"]],
-  ["agents", "Agents", ["builder", "admin"]],
-  ["servers", "MCP servers", ["builder", "admin"]],
-  ["--", "Govern", ["admin"]],
-  ["dashboard", "Dashboard", ["admin"]],
-  ["approvals", "Approvals", ["admin"]],
-  ["teams", "Teams & policy", ["admin"]],
-  ["users", "Users & roles", ["admin"]],
-  ["models", "Models & pricing", ["admin"]],
-  ["audit", "Audit log", ["admin"]],
+  ["chat", "Chat", R.chat],
+  ["--", "Build", R.build],
+  ["agents", "Agents", R.build],
+  ["servers", "MCP servers", R.build],
+  ["systems", "Systems", R.build],
+  ["--", "Govern", R.observe],
+  ["dashboard", "Dashboard", R.observe],
+  ["approvals", "Approvals", R.manage],
+  ["departments", "Departments", R.manage],
+  ["teams", "Teams & policy", R.manage],
+  ["users", "Users & roles", R.manage],
+  ["models", "Models & pricing", R.manage],
+  ["security", "Security", R.observe],
+  ["audit", "Audit log", R.observe],
 ];
+
+/** One budget line + bar in the sidebar. set(null) hides it. */
+function meterRow() {
+  const line = h("div", { class: "meter-line" }), bar = h("div", { class: "meter" }, h("i"));
+  return {
+    line, bar,
+    set(label, spent, limit) {
+      line.hidden = label == null; bar.hidden = label == null || limit == null;
+      if (label == null) return;
+      line.replaceChildren(h("span", null, label), h("b", null, `${usd(spent)}${limit != null ? " / " + usd(limit) : ""}`));
+      if (limit != null) { const pct = Math.min(100, (spent / (limit || 1)) * 100); bar.firstChild.style.width = pct + "%"; bar.classList.toggle("hot", pct > 80); }
+    },
+  };
+}
 
 async function boot() {
   try { me = await api("GET", "/api/me"); } catch { return showLogin(); }
-  const meterBox = h("div", { class: "meter-line" }), meterBar = h("div", { class: "meter" }, h("i"));
+  if (me.mustChangePassword) return showPasswordChange();
+  const primary = meterRow(), deptMeter = meterRow();
   const nav = h("nav", null, h("div", { class: "brand" }, cube(), h("b", { class: "gradtext" }, "AI Platform")));
   const view = h("div", { id: "view" });
   $("#app").replaceChildren(h("div", { class: "shell" }, nav, view));
 
   window.refreshMeter = async () => {
     me = await api("GET", "/api/me").catch(() => me);
+    if (!me?.budget) return;
     const b = me.budget;
-    const [spent, limit, label] = b.userLimitUsd != null ? [b.userSpentUsd, b.userLimitUsd, "Your budget"] : b.teamLimitUsd != null ? [b.teamSpentUsd, b.teamLimitUsd, "Team budget"] : [b.userSpentUsd, null, "Spent this month"];
-    meterBox.replaceChildren(h("span", null, label), h("b", null, `${usd(spent)}${limit != null ? " / " + usd(limit) : ""}`));
-    meterBar.hidden = limit == null;
-    if (limit != null) { const pct = Math.min(100, (spent / (limit || 1)) * 100); meterBar.firstChild.style.width = pct + "%"; meterBar.classList.toggle("hot", pct > 80); }
+    if (b.userLimitUsd != null) primary.set("Your budget", b.userSpentUsd, b.userLimitUsd);
+    else if (b.teamLimitUsd != null) primary.set("Team budget", b.teamSpentUsd, b.teamLimitUsd);
+    else primary.set("Spent this month", b.userSpentUsd, null);
+    if (b.deptLimitUsd != null) deptMeter.set("Department budget", b.deptSpentUsd, b.deptLimitUsd); else deptMeter.set(null);
   };
   refreshMeter();
 
@@ -129,22 +212,34 @@ async function boot() {
     for (const b of nav.querySelectorAll("button.nav")) b.classList.toggle("active", b.dataset.name === name);
     view.replaceChildren(h("div", { class: "muted" }, "Loading…"));
     try { const box = h("div"); await views[name](box); view.replaceChildren(box); }
-    catch (e) { if (e.status !== 401) view.replaceChildren(h("div", { class: "bad" }, e.message)); }
+    catch (e) { if (e.status !== 401 && e.code !== "PASSWORD_CHANGE_REQUIRED") view.replaceChildren(h("div", { class: "bad" }, e.message)); }
   };
   window.reload = () => go(current);
+  window.navigate = go; // lets one screen link to another
   for (const [name, label, roles] of NAV) {
     if (!roles.includes(me.role)) continue;
-    nav.append(name === "--" ? h("div", { class: "sec" }, label) : h("button", { class: "nav", title: label, "data-name": name, onclick: () => go(name) }, icon(name), h("span", null, label)));
+    const text = name === "departments" && me.role !== "admin" ? "My department" : label;
+    nav.append(name === "--" ? h("div", { class: "sec" }, label) : h("button", { class: "nav", title: text, "data-name": name, onclick: () => go(name) }, icon(name), h("span", null, text)));
   }
+  const where = [me.department?.name, me.team?.name].filter(Boolean).join(" / ");
   nav.append(h("div", { class: "spacer" }), h("div", { class: "me" },
     h("div", { class: "who" }, h("div", { class: "avatar" }, me.username[0].toUpperCase()),
-      h("div", null, h("b", null, me.username), h("span", null, `${me.role}${me.team ? " · " + me.team.name : ""}`))),
-    meterBox, meterBar,
+      h("div", null, h("b", null, me.username), h("span", null, ROLE_LABEL[me.role] ?? me.role), where && h("span", { title: where }, where))),
+    primary.line, primary.bar, deptMeter.line, deptMeter.bar,
     h("div", { class: "btns" },
       h("button", { class: "small", title: "Toggle light/dark", onclick: toggleTheme }, "◐", h("span", { class: "lbl" }, " Theme")),
-      h("button", { class: "small", title: "Sign out", onclick: async () => { await api("POST", "/api/auth/logout", {}); showLogin(); } }, h("span", { class: "ic-m" }, icon("logout")), h("span", { class: "lbl" }, "Sign out")))));
-  go("chat");
+      h("button", { class: "small", title: "Sign out", onclick: signOut }, h("span", { class: "ic-m" }, icon("logout")), h("span", { class: "lbl" }, "Sign out"))),
+    h("div", { class: "btns" },
+      h("button", { class: "small", title: "Change password", onclick: () => go("password") }, h("span", { class: "ic-m" }, icon("password")), h("span", { class: "lbl" }, "Change password")))));
+  go(has(R.chat) ? "chat" : "dashboard");
 }
+
+views.password = async (root) => {
+  const f = passwordForm(async () => toast("Password changed. Your other sessions were signed out."));
+  root.append(h("h2", null, "Change password"),
+    h("div", { class: "muted", style: "margin-bottom:10px" }, "Use 12 or more characters, not containing your username and not a common password. Changing it signs you out on every other device."),
+    h("form", { class: "card formcol", onsubmit: f.submit }, f.cur, f.next, f.again, f.err, h("div", { class: "row" }, h("button", { class: "primary", type: "submit" }, "Change password"))));
+};
 
 // ---------------------------------------------------------------- chat
 function esc(s) { return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
